@@ -10,6 +10,7 @@
 //   2. 후보 = D 에 참가 중(대기 아님)인 멤버 중 수상 가능(presence.eligibility)한 사람
 //   3. 후보 중 D 스크롤 최소 → 지급. 동점 n빵 · 나머지 이월. 후보 없으면 전액 이월. 0 이면 아무 일 없음
 //   4. D 가 일요일이면: 이월분은 버림 + 그 주 순위 저장(lastWeek) + WEEK_RESULT
+//   3-1. [11/19] 받은 금액은 주간 점수와 **적립 포인트(savedPoints)** 양쪽에 더한다 (POINTS_API.md §2-4)
 //   5. potDays/D settled, 다음 날 carriedIn, groups.lastSettledDate = D — 한 트랜잭션
 // 정산 뒤에 늦게 온 기록은 결과를 바꾸지 않는다.
 // ─────────────────────────────────────────────────────────────
@@ -125,9 +126,12 @@ async function settleDay(gid, D, now = Date.now()) {
     if (pot > 0 && n > 0 && share > 0) {
       for (const s of alive) {
         const wp = points.addPoints(s.data(), wk, share);
-        tx.update(s.ref, { weekPoints: wp });
+        // [11/19] 같은 금액을 적립 포인트에도 — 주간 점수는 월요일에 1,000 으로 돌아가지만 이건 남는다
+        const saved = points.savedOf(s.data()) + share;
+        tx.update(s.ref, { weekPoints: wp, savedPoints: saved });
         after[s.id] = wp;
         winners.push({
+          savedPoints: saved,
           userId: s.id,
           nickname: names.get(s.id) || "이름 없음",
           scrolls: minScroll,
@@ -138,7 +142,11 @@ async function settleDay(gid, D, now = Date.now()) {
     const carriedOut = sunday ? 0 : leftover; // 일요일 남은 몫은 버림 (11/4 확정)
     tx.set(
       points.potRef(gid, D),
-      { date: D, fines: p.fines || 0, carriedIn: p.carriedIn || 0, pot, settled: true, settledAt: now, winners, carriedOut, discarded: sunday ? leftover : 0 },
+      {
+        date: D, fines: p.fines || 0, carriedIn: p.carriedIn || 0, pot, settled: true, settledAt: now,
+        winners: winners.map(({ savedPoints, ...w }) => w), // 적립 합계는 이력에 안 남긴다 (알림용)
+        carriedOut, discarded: sunday ? leftover : 0,
+      },
       { merge: true },
     );
     if (carriedOut > 0) {
@@ -183,7 +191,7 @@ async function settleDay(gid, D, now = Date.now()) {
       type: "POINTS_AWARDED", groupId: gid, groupName: out.groupName,
       title: `${out.groupName} · 포인트`,
       body: `어제 가장 적게 봤어요 · +${w.received}점`,
-      extra: { delta: w.received, date: D },
+      extra: { delta: w.received, date: D, savedPoints: w.savedPoints },
     });
   }
   if (out.ranking) {
@@ -205,6 +213,43 @@ async function settleDay(gid, D, now = Date.now()) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// [11/19] 과거 수상분을 적립 포인트로 채우기 — 그룹마다 한 번만 (groups.savedBackfillAt)
+//   적립 포인트를 넣기 전 정산(potDays.winners)에서 받은 금액을 지금 멤버의 savedPoints 에 더한다.
+//   가입(재가입)하기 전 날짜의 수상분은 세지 않는다 — 탈퇴하면 적립이 사라지는 규칙과 맞춘다.
+// ─────────────────────────────────────────────────────────────
+async function backfillSaved(gid, now = Date.now()) {
+  const gRef = points.groupRef(gid);
+  const [potSnap, memSnap] = await Promise.all([gRef.collection("potDays").get(), gRef.collection("members").get()]);
+  const sums = {};
+  for (const m of memSnap.docs) {
+    const joinedDate = toKSTDateString(m.data().joinedAt || 0);
+    let sum = 0;
+    potSnap.forEach((d) => {
+      const p = d.data();
+      if (!p.settled || !p.date || p.date < joinedDate) return;
+      for (const w of p.winners || []) if (w.userId === m.id) sum += Number(w.received) || 0;
+    });
+    sums[m.id] = sum;
+  }
+  const done = await db.runTransaction(async (tx) => {
+    const gSnap = await tx.get(gRef);
+    if (!gSnap.exists || gSnap.data().savedBackfillAt) return null;
+    const snaps = [];
+    for (const id of Object.keys(sums)) snaps.push(await tx.get(gRef.collection("members").doc(id)));
+    const applied = [];
+    for (const s of snaps) {
+      if (!s.exists || !sums[s.id]) continue;
+      tx.update(s.ref, { savedPoints: points.savedOf(s.data()) + sums[s.id] });
+      applied.push(`${s.id.slice(0, 6)}+${sums[s.id]}`);
+    }
+    tx.update(gRef, { savedBackfillAt: now });
+    return applied;
+  });
+  if (done && done.length) logger.success(`적립 포인트 채움 — gid: ${gid}, ${done.join(", ")}`);
+  return done;
+}
+
+// ─────────────────────────────────────────────────────────────
 // 1분마다 — 정산할 날이 남은 그룹을 찾아 차례로
 // ─────────────────────────────────────────────────────────────
 let running = false;
@@ -220,6 +265,8 @@ async function runDue(now = Date.now(), { force = false } = {}) {
     const snap = await db.collection("groups").get();
     for (const doc of snap.docs) {
       const g = doc.data();
+      // [11/19] 과거 수상분 → 적립 포인트 (한 번만). 아래 정산보다 **먼저** 해야 두 번 세지 않는다
+      if (!g.savedBackfillAt) await backfillSaved(doc.id, now);
       let d = g.lastSettledDate;
       if (!d) {
         // 처음 보는 그룹 — 기준점(이 날까지는 정산 끝)을 찍는다.
@@ -244,4 +291,4 @@ async function runDue(now = Date.now(), { force = false } = {}) {
   }
 }
 
-module.exports = { settleDay, runDue, lastDueDate, scrollsBetween, SETTLE_DELAY_MS };
+module.exports = { settleDay, backfillSaved, runDue, lastDueDate, scrollsBetween, SETTLE_DELAY_MS };

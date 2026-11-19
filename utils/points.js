@@ -7,6 +7,13 @@
 //     waitingWeek  "2026-11-02"                가입한 주. 그 주 동안은 대기(점수 없음). 만든 사람 · 옛 멤버는 없음
 //   → 월요일 리셋을 따로 "쓰지" 않아도 새 주 키가 없으니 저절로 1,000 이 된다.
 //   → 대기도 따로 풀지 않아도 다음 주엔 waitingWeek 가 지난 주라 저절로 참가.
+//     savedPoints  450                        적립 포인트 (11/19, POINTS_API.md §2-4). 정산에서 받은 벌금통을 계속 쌓는 값.
+//                                             월요일에도 그대로. 선물을 사면 줄어든다. 탈퇴하면 멤버 문서와 함께 사라진다
+//     giftRegistered true · giftWeek "2026-11-16"   선물을 한 번이라도 걸었나 · 처음 건 주 (§11)
+//     openGiftId   "g_…"                      지금 걸려 있는(안 팔린) 내 선물. 한 사람 1개
+//   [11/19] 선물을 걸어야 참가 (§11-4): GIFT_START_WEEK 뒤에 가입한 사람은 선물을 건 **다음 주**부터 참가.
+//     그 전부터 참가 중이던 사람은 그대로 참가 (대기로 내리지 않는다).
+//   groups/{gid}/gifts/{giftId}   선물 (routes/gifts.js)
 //   주별로 나눈 이유: 일요일 정산(월요일 00:05)이 지난주 점수에 지급해야 하는데, 그 사이 월요일 00:01 에
 //   온 벌금은 이번 주에서 빠져야 한다. 점수가 칸 하나면 둘이 섞인다.
 //
@@ -33,9 +40,29 @@ const KEEP_WEEKS = 3;
 const groupRef = (gid) => db.collection("groups").doc(gid);
 const potRef = (gid, date) => groupRef(gid).collection("potDays").doc(date);
 
-// 그 주에 대기 중인가 (가입한 주 = 대기)
+// [11/19] 이 주(월요일 날짜)부터 가입한 사람은 선물을 걸어야 참가한다. 배포한 주로 맞춘다.
+//   그 전 주에 가입해 이미 참가 중인 사람은 해당 없음 (대기로 내리지 않는다)
+const GIFT_START_WEEK = process.env.GIFT_START_WEEK || "2026-11-16";
+
+// 선물을 걸어야 참가하는 멤버인가
+function needsGift(member) {
+  return !!member && typeof member.waitingWeek === "string" && member.waitingWeek >= GIFT_START_WEEK;
+}
+
+// 그 주에 대기 중인가
+//   가입한 주 = 대기. 선물 조건이 붙은 멤버는 선물을 걸기 전까지 계속 대기, 건 주까지 대기 (다음 월요일부터 참가)
 function isWaiting(member, wk) {
-  return !!member && member.waitingWeek === wk;
+  if (!member) return false;
+  if (member.waitingWeek === wk) return true;
+  if (!needsGift(member) || wk < member.waitingWeek) return false;
+  if (!member.giftRegistered) return true;
+  return typeof member.giftWeek === "string" && member.giftWeek >= wk;
+}
+
+// 적립 포인트 (없으면 0)
+function savedOf(member) {
+  const v = member && member.savedPoints;
+  return typeof v === "number" ? v : 0;
 }
 
 // 그 주 점수. 대기면 null
@@ -82,7 +109,10 @@ module.exports = {
   HOURLY_DUP_WINDOW_MS,
   groupRef,
   potRef,
+  GIFT_START_WEEK,
+  needsGift,
   isWaiting,
+  savedOf,
   pointsOf,
   addPoints,
   nextDate,

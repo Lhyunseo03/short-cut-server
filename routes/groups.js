@@ -283,6 +283,7 @@ router.get("/groups", verifyToken, async (req, res) => {
       ...toGroupSummary(d),
       myTodayCount: todayCount,
       myPoints: points.pointsOf(myMemberDocs[i].exists ? myMemberDocs[i].data() : null, wk),
+      mySavedPoints: points.savedOf(myMemberDocs[i].exists ? myMemberDocs[i].data() : null), // [11/19] 적립 포인트
     }));
     groups.sort((a, b) => b.createdAt - a.createdAt); // 최근 만든 것부터
 

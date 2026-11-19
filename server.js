@@ -87,6 +87,7 @@ app.use(require("./routes/groups").router);
 app.use(require("./routes/invites").router);
 // [7주차] 그룹 한도 초과 알림 · 넛지 (G7 · G8)
 app.use(require("./routes/groupAlerts").router);
+app.use(require("./routes/gifts").router); // [11/19] 선물 (POINTS_API.md §11)
 // [8~9주차] 한도 변경 제안 · 투표 · 월요일 적용 (G9). sweeper 가 1분마다 마감 · 적용을 확인한다
 const proposals = require("./routes/proposals");
 app.use(proposals.router);

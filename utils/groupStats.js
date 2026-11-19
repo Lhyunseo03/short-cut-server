@@ -21,7 +21,14 @@ const presence = require("./presence");
 // 벌금이 깎이면 다음 새로고침에 바로 보인다.
 function withPoints(row, m, now) {
   const wk = points.weekKey(now);
-  return { ...row, points: points.pointsOf(m.member, wk), waiting: points.isWaiting(m.member, wk) };
+  return {
+    ...row,
+    points: points.pointsOf(m.member, wk),
+    waiting: points.isWaiting(m.member, wk),
+    // [11/19] 적립 포인트 · 선물을 건 적 있나 (POINTS_API.md §2-4 · §11)
+    savedPoints: points.savedOf(m.member),
+    giftRegistered: !!(m.member && m.member.giftRegistered),
+  };
 }
 
 const ONE_HOUR_MS = 60 * 60 * 1000;

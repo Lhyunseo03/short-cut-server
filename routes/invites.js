@@ -190,6 +190,7 @@ router.get("/invites/:code", verifyToken, async (req, res) => {
       code: loaded.code,
       expiresAt: loaded.invite.expiresAt,
       alreadyMember: already, // 앱: true 면 "가입하기" 대신 "열기" 를 보여주면 된다
+      giftRequired: true, // [11/19] 선물을 걸어야 참가 (POINTS_API.md §11) — 앱이 가입 안내창에 한 줄 띄움
       group: {
         groupId: loaded.group.id,
         name: g.name,
@@ -344,7 +345,7 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
     const count = gSnap.exists ? (gSnap.data().memberCount ?? 1) : 1;
     const left = Math.max(0, count - 1);
 
-    tx.delete(mRef);
+    tx.delete(mRef); // 주간 점수 · 적립 포인트도 같이 사라진다
     if (gSnap.exists) {
       if (left === 0)
         tx.delete(gRef); // 마지막 한 명 → 그룹도 정리
@@ -371,6 +372,11 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
   });
 
   if (result.status >= 400) return result;
+
+  // [11/19] 선물 정리 (POINTS_API.md §11-1) — 걸어 둔 선물은 지우고, 팔렸는데 아직 안 준 선물은 ownerLeft 표시
+  await require("./gifts").onMemberLeft(gid, userId, result.body.groupDeleted).catch((err) =>
+    logger.error(`탈퇴 선물 정리 실패 — gid: ${gid}, ${err.message}`),
+  );
 
   logger.info(
     `그룹 ${reason} — gid: ${gid}, user: ${userId}` +

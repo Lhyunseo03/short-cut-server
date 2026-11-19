@@ -407,3 +407,36 @@ data message: `{ type, groupId, groupName, title, body, sentAt, ...extra }` — 
 - 그룹 탈퇴가 하나라도 실패하면 500 (계정만 지워지고 유령 멤버가 남지 않게). 다시 부르면 남은 것부터 이어서 됨
 - 그 사람이 만든 초대 코드(invites)는 남겨 둠 — 24시간 뒤 만료, 그룹 가입엔 문제 없음
 - 앱은 지금처럼 탈퇴 전에 그룹을 먼저 나가도 됨 (이미 나간 그룹은 목록에 없어서 서버가 건너뜀)
+
+---
+
+## 12. 적립 포인트 · 선물 (11/19 추가 — 자세한 규칙은 앱 레포 POINTS_API.md §2-4 · §11)
+
+### 응답에 추가된 칸
+| 어디 | 칸 | 뜻 |
+|---|---|---|
+| `GET /groups/{gid}` · `GET /groups/{gid}/status` 의 `members[]` | `savedPoints` | 적립 포인트. 일일 정산에서 받은 벌금통을 계속 쌓은 값. 월요일에도 그대로, 선물을 사면 줄어든다 |
+| 〃 | `giftRegistered` | 선물을 한 번이라도 걸었나 |
+| `GET /groups` 의 각 그룹 | `mySavedPoints` | 내 적립 포인트 |
+| `GET /invites/{code}` | `giftRequired: true` | 선물을 걸어야 참가하는 그룹 |
+| FCM `POINTS_AWARDED` data | `savedPoints` | 지급 뒤 적립 합계 |
+
+### 대기 → 참가 조건
+- 2026-11-16 주부터 가입한 사람(그룹을 만든 사람 포함)은 **선물을 건 다음 주 월요일**부터 참가한다. 안 걸면 계속 대기 (`waiting: true`, `points: null`).
+- 그 전부터 참가 중이던 사람은 그대로 참가한다. 선물을 걸기 전에는 살 수만 없다.
+- 기준 주는 `utils/points.js` 의 `GIFT_START_WEEK` (환경 변수로 바꿀 수 있음).
+
+### 엔드포인트 (그 그룹 멤버가 아니면 전부 403, 실패는 `{ "error": "보여 줄 문구" }`)
+| 메서드 · 경로 | 본문 | 응답 |
+|---|---|---|
+| `GET /groups/{gid}/gifts` | | `{ gifts: [gift] }` — 열린 선물 + 팔렸는데 아직 안 받은 선물 + 받은 지 7일 안 된 선물 |
+| `POST /groups/{gid}/gifts` | `{ name, price }` | `{ status, gift }` — 내 열린 선물이 없으면 등록, 있으면 수정. 400: name 1~30자 · price 1~9,999,999 정수 |
+| `POST /groups/{gid}/gifts/{giftId}/buy` | | `{ status, savedPoints, gift }` — 403 내 선물 · 선물 안 걺 · 대기 중 / 404 없는 선물 / 409 이미 팔림 / 400 적립 부족. 판 사람에게 `GIFT_BOUGHT` |
+| `POST /groups/{gid}/gifts/{giftId}/received` | | `{ status, gift }` — 산 사람만(403). 안 팔린 선물 409. 이미 받았으면 그대로 200. 판 사람에게 `GIFT_RECEIVED` |
+
+`gift` = `{ giftId, ownerId, ownerNickname, name, price, status("open"|"sold"|"received"), buyerId, buyerNickname, createdAt, soldAt, receivedAt, ownerLeft }`
+
+- 산 사람의 적립에서 `price` 만큼 빠지고, 판 사람에게는 포인트가 가지 않는다.
+- 탈퇴하면 걸어 둔 선물은 지워지고, 팔렸는데 아직 안 준 선물은 `ownerLeft: true` 로 남는다. 적립 포인트도 사라진다.
+- 배포 후 서버가 처음 켜질 때 그룹마다 한 번, 과거 정산에서 받은 금액을 지금 멤버의 적립 포인트로 채운다 (`groups.savedBackfillAt`).
+
