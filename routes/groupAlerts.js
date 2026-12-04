@@ -5,8 +5,9 @@
 //   앱이 "내가 이 그룹 한도를 넘었다" 고 보고 → 나머지 멤버에게 FCM GROUP_ALERT
 //   (넘은 본인은 앱이 G2 확인 팝업을 띄운다 — 서버는 본인에게 안 보낸다)
 //
-// POST /groups/:gid/nudge   { targetId | targetUserId }
-//   지금 시간당 그룹 한도를 넘고 있는 멤버에게 FCM NUDGE
+// POST /groups/:gid/nudge   { targetId | targetUserId, message? }
+//   지금 시간당 그룹 한도를 넘고 있는 멤버에게 FCM NUDGE (앱 화면의 이름은 "알림 보내기")
+//   [12/5] message(1~30자, 선택)를 같이 보낼 수 있다. 푸시 data 에 senderNickname · message 를 싣고 title 은 안 보낸다
 //
 // Firestore
 //   groups/{gid}/alerts/{uid}_{YYYY-MM-DD}_daily        ← 일간: 그룹당 하루 1번
@@ -32,6 +33,7 @@ const { startOfKSTDay } = require("../utils/time");
 const router = express.Router();
 
 const NUDGE_INTERVAL_MS = 10 * 60 * 1000; // G7: 쌍당 10분
+const NUDGE_MESSAGE_MAX = 30; // [12/5] 알림에 같이 보내는 메시지 글자 수
 const KST_OFFSET = 9 * 60 * 60 * 1000;
 
 function groupRef(gid) {
@@ -203,12 +205,14 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
 });
 
 // ═════════════════════════════════════════════════════════════
-// POST /groups/:gid/nudge — 넛지 (G7)
+// POST /groups/:gid/nudge — 알림 보내기 (G7, 코드 · FCM type 이름은 NUDGE 그대로)
 // ═════════════════════════════════════════════════════════════
 // 조건 ① 둘 다 이 그룹 멤버 ② 자기 자신 아님
 //      ③ 대상이 **지금** 시간당 그룹 한도에 닿아 있음 (최근 1시간 ≥ 시간당 한도 — 앱의 종 표시와 같은 기준)
 //         → 그만 보면 1시간 안에 저절로 대상에서 빠진다. 하루 종일 독촉당하지 않는다
 //      ④ 같은 사람에게 10분 안에 또 못 보냄 (쌍마다 따로 — A→C 와 B→C 는 독립)
+// [12/5] message — 30자까지 한마디를 같이 보낸다 (선택). 내용은 검사하지 않는다 (같은 그룹은 아는 사이라는 전제).
+//   위 ③ · ④ 가 그대로라 한도를 넘은 사람에게 10분에 한 번만 간다. 글자 수가 넘으면 400 — 10분 제한을 쓰기 전에 거른다.
 // ④는 트랜잭션: 두 번 빠르게 눌러도 한 번만 나간다.
 router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
   try {
@@ -223,6 +227,19 @@ router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
       return res.status(400).json({ error: "자기 자신에게는 보낼 수 없어요" });
     }
 
+    // [12/5] 메시지 (선택). 앞뒤 공백을 지우고, 비었으면 없는 것으로. 글자 수는 이모지도 1자로 센다
+    let message = null;
+    if (req.body.message !== undefined && req.body.message !== null) {
+      if (typeof req.body.message !== "string") {
+        return res.status(400).json({ error: "메시지는 글자로 적어 주세요" });
+      }
+      const text = req.body.message.trim();
+      if (Array.from(text).length > NUDGE_MESSAGE_MAX) {
+        return res.status(400).json({ error: `메시지는 ${NUDGE_MESSAGE_MAX}자까지 보낼 수 있어요` });
+      }
+      if (text.length > 0) message = text;
+    }
+
     const m = await loadAsMember(gid, userId);
     if (m.error) return res.status(m.status).json({ error: m.error });
 
@@ -234,7 +251,7 @@ router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
     const { lastHourCount } = await liveCounts(targetId, now);
     if (!Number.isInteger(hourlyLimit) || lastHourCount < hourlyLimit) {
       return res.status(409).json({
-        error: "지금은 넛지를 보낼 수 없어요 (시간당 한도를 넘고 있을 때만)",
+        error: "지금은 알림을 보낼 수 없어요 (시간당 한도를 넘고 있을 때만)",
         lastHourCount,
         hourlyLimit: hourlyLimit ?? null,
       });
@@ -257,14 +274,17 @@ router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
     const groupName = m.g.name || "그룹";
     res.json({ status: "ok" });
 
-    logger.success(`넛지 — gid: ${gid}, ${userId} → ${targetId} (최근 1시간 ${lastHourCount}/${hourlyLimit})`);
+    logger.success(
+      `넛지 — gid: ${gid}, ${userId} → ${targetId} (최근 1시간 ${lastHourCount}/${hourlyLimit})` + (message ? `, 메시지 ${Array.from(message).length}자` : ""),
+    );
+    // [12/5] 제목은 안 보낸다 (앱이 그룹 이름으로 만든다). 앱은 senderNickname · message 로 문구를 만들고,
+    //   body 는 그 칸을 모르는 옛 앱이 그대로 보여 줄 문장. "최근 1시간 N개" 는 뺐다
     pushToUsers([targetId], {
       type: "NUDGE",
       groupId: gid,
       groupName,
-      title: `${groupName} · 넛지`,
-      body: `${name} 님이 넛지를 보냈어요. 최근 1시간 ${lastHourCount}개 — 잠깐 쉬어 볼까요?`,
-      extra: { fromUserId: userId },
+      body: message ? `${name} 님이 메시지를 보냈어요 "${message}"` : `${name} 님이 알림을 보냈어요. 잠깐 쉬어 볼까요?`,
+      extra: { fromUserId: userId, senderNickname: name, ...(message ? { message } : {}) },
     });
   } catch (err) {
     logger.error(`넛지 실패 — ${err.message}`);
@@ -272,4 +292,4 @@ router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
   }
 });
 
-module.exports = { router, NUDGE_INTERVAL_MS };
+module.exports = { router, NUDGE_INTERVAL_MS, NUDGE_MESSAGE_MAX };

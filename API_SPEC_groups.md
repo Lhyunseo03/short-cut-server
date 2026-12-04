@@ -469,3 +469,14 @@ data message: `{ type, groupId, groupName, title, body, sentAt, ...extra }` — 
 - 예약 적용은 읽을 때 한다: `/sync` · `/mode` · `/mode/reserve` 를 처리하기 전에 `pendingModeAt <= 지금` 이면 일반으로 바꾸고 예약을 지운다.
 - 바뀐 게 있을 때만 다른 기기에 `COUNT_UPDATED`.
 
+---
+
+## 15. 알림 보내기에 메시지 (12/5)
+
+`POST /groups/{gid}/nudge  { targetId, message? }`
+- `message`: 선택. 앞뒤 공백을 지운 뒤 1~30자 (이모지도 1자). 넘으면 400 `메시지는 30자까지 보낼 수 있어요`, 글자가 아니면 400. 비어 있으면 없는 것으로 본다.
+- 보낼 수 있는 조건(대상이 시간당 한도를 넘는 중, 같은 사람에게 10분에 한 번)은 그대로. 내용은 검사하지 않는다.
+- FCM `NUDGE` data: `title` 은 **보내지 않는다** (앱이 그룹 이름으로 만든다). `senderNickname` 추가, 메시지가 있으면 `message` 추가 (없으면 키 없음). `fromUserId` · `groupId` · `groupName` 은 그대로.
+- `body`: 메시지 있을 때 `OO 님이 메시지를 보냈어요 "내용"` / 없을 때 `OO 님이 알림을 보냈어요. 잠깐 쉬어 볼까요?` ("최근 1시간 N개" 는 뺌)
+- 409 문구: `지금은 알림을 보낼 수 없어요 (시간당 한도를 넘고 있을 때만)` ("넛지" → "알림")
+

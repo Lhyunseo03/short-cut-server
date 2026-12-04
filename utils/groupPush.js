@@ -45,7 +45,8 @@ async function pushToUsers(userIds, { type, groupId, groupName, title, body, ext
       type,
       groupId: String(groupId || ""),
       groupName: String(groupName || ""),
-      title: String(title || ""),
+      // [12/5] title 을 안 넘기면 키 자체를 안 보낸다 (NUDGE — 앱이 그룹 이름으로 제목을 만든다)
+      ...(title === undefined || title === null ? {} : { title: String(title) }),
       body: String(body || ""),
       sentAt: String(Date.now()),
     };
