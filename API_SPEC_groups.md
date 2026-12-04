@@ -440,3 +440,32 @@ data message: `{ type, groupId, groupName, title, body, sentAt, ...extra }` — 
 - 탈퇴하면 걸어 둔 선물은 지워지고, 팔렸는데 아직 안 준 선물은 `ownerLeft: true` 로 남는다. 적립 포인트도 사라진다.
 - 배포 후 서버가 처음 켜질 때 그룹마다 한 번, 과거 정산에서 받은 금액을 지금 멤버의 적립 포인트로 채운다 (`groups.savedBackfillAt`).
 
+---
+
+## 13. 가입 · 생성할 때 선물 필수 (12/4 — POINTS_API.md §11-7)
+
+| 메서드 · 경로 | 바뀐 것 |
+|---|---|
+| `POST /groups` | 본문에 `gift: { name, price }` 필수. 없거나 형식이 틀리면 400 `선물을 걸어야 참여할 수 있어요` (그룹을 만들지 않는다). 응답에 `groupId`, `giftRegistered: true` 추가 |
+| `POST /groups/join` | 본문에 `gift: { name, price }` 필수. 없거나 틀리면 400 (가입하지 않는다). 가입과 선물 등록은 한 트랜잭션. 응답에 `giftRegistered: true`. 이미 멤버면 지금처럼 200, `gift` 는 무시 |
+| `GET /invites/{code}` | `gifts: [{ ownerNickname, name, price }]` — 지금 열려 있는 선물만, 가격 낮은 순 |
+
+- 검사 기준은 선물 등록과 같다 (`utils/giftRules.js`): name 1~30자, price 1~9,999,999 정수.
+- 이 변경 전에 들어와 선물이 없는 멤버는 그대로 둔다 (걸 때까지 대기 또는 구매 불가 — §12 의 규칙).
+
+## 14. 모드 변경 제한 (12/4 — POINTS_API.md §12)
+
+일반 → 하드는 바로, 하드 → 일반은 **다음 주 월요일 00:00 KST** 로 예약만 된다. 하드를 다시 고르면 예약 취소.
+저장: `users/{uid}` 의 `appMode` · `pendingMode`("normal" | null) · `pendingModeAt`(ms | null). 코드는 `utils/mode.js`.
+
+| 메서드 · 경로 | 동작 |
+|---|---|
+| `POST /mode { deviceId, mode: "hard" }` | 바로 하드, 걸려 있던 예약 취소 |
+| `POST /mode { deviceId, mode: "normal" }` | 지금 하드면 바로 바꾸지 않고 예약으로 처리. 지금 일반이면 그대로 |
+| `POST /mode/reserve { deviceId, mode: "normal" }` | 지금 하드면 예약. 이미 예약돼 있으면 그대로. 이미 일반이면 아무 일도 안 함. `mode` 가 "normal" 이 아니면 400 |
+| `GET /sync` | `appMode` · `pendingMode` · `pendingModeAt` (값이 없어도 null 로 항상 넣는다) |
+
+- 세 경로 응답: `{ status, appMode, pendingMode, pendingModeAt, appModeAt }`.
+- 예약 적용은 읽을 때 한다: `/sync` · `/mode` · `/mode/reserve` 를 처리하기 전에 `pendingModeAt <= 지금` 이면 일반으로 바꾸고 예약을 지운다.
+- 바뀐 게 있을 때만 다른 기기에 `COUNT_UPDATED`.
+

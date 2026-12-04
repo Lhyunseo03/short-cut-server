@@ -29,7 +29,9 @@ const express = require("express");
 const { db, admin } = require("../utils/firebase");
 const logger = require("../utils/logger");
 const { verifyToken } = require("../middleware/auth");
-const { saveNickname, resolveDisplayName } = require("../utils/nickname");
+const { saveNickname, resolveDisplayName, resolveDisplayNames } = require("../utils/nickname");
+// [12/4] 가입할 때 선물을 같이 건다 (POINTS_API.md §11-7)
+const { parseGift, newGiftDoc, firstGiftFields, GIFT_REQUIRED_ERROR } = require("../utils/giftRules");
 const {
   groupsRef,
   membersRef,
@@ -183,14 +185,27 @@ router.get("/invites/:code", verifyToken, async (req, res) => {
     }
 
     const g = loaded.group.data();
-    const already = (await membersRef(loaded.group.id).doc(req.userId).get())
-      .exists;
+    // [12/4] 지금 걸려 있는(안 팔린) 선물 — 가입 창에서 보고 내 선물과 가격을 정한다 (§11-7)
+    const [meSnap, giftSnap] = await Promise.all([
+      membersRef(loaded.group.id).doc(req.userId).get(),
+      groupsRef().doc(loaded.group.id).collection("gifts").where("status", "==", "open").get(),
+    ]);
+    const already = meSnap.exists;
+    const open = giftSnap.docs.map((d) => d.data());
+    const fallbacks = Object.fromEntries(open.filter((x) => x.ownerNickname).map((x) => [x.ownerId, x.ownerNickname]));
+    const names = open.length
+      ? await resolveDisplayNames(open.map((x) => x.ownerId), fallbacks).catch(() => new Map())
+      : new Map();
+    const gifts = open
+      .sort((a, b) => (a.price || 0) - (b.price || 0))
+      .map((x) => ({ ownerNickname: names.get(x.ownerId) || x.ownerNickname || "이름 없음", name: x.name, price: x.price }));
 
     res.json({
       code: loaded.code,
       expiresAt: loaded.invite.expiresAt,
       alreadyMember: already, // 앱: true 면 "가입하기" 대신 "열기" 를 보여주면 된다
       giftRequired: true, // [11/19] 선물을 걸어야 참가 (POINTS_API.md §11) — 앱이 가입 안내창에 한 줄 띄움
+      gifts, // [12/4] 열린 선물 [{ ownerNickname, name, price }]
       group: {
         groupId: loaded.group.id,
         name: g.name,
@@ -231,11 +246,14 @@ router.post("/groups/join", verifyToken, async (req, res) => {
       (await resolveDisplayName(userId));
 
     const now = Date.now();
+    // [12/4] 선물 필수 (§11-7). 이미 멤버면 gift 를 보지 않으므로 검사 결과는 트랜잭션 안에서 쓴다
+    const gift = parseGift(req.body.gift);
 
     const result = await db.runTransaction(async (tx) => {
       // ── 읽기는 전부 먼저. Firestore 트랜잭션은 쓰기 뒤의 읽기를 허용하지 않는다 ──
       const gRef = groupsRef().doc(gid);
       const mRef = membersRef(gid).doc(userId);
+      const giftRef = gRef.collection("gifts").doc(`g_${gRef.collection("gifts").doc().id}`);
       const gSnap = await tx.get(gRef);
       const mSnap = await tx.get(mRef);
       const uSnap = await tx.get(userRef(userId)); // [9주차] 내가 든 그룹 수 (G3: 5개 미만)
@@ -248,6 +266,9 @@ router.post("/groups/join", verifyToken, async (req, res) => {
           body: { status: "ok", groupId: gid, alreadyMember: true },
         };
       }
+
+      // 새로 들어오는 사람은 선물이 있어야 한다. 없으면 가입 자체를 하지 않는다 (선물 없는 멤버가 안 생기게)
+      if (gift.error) return { status: 400, body: { error: GIFT_REQUIRED_ERROR } };
 
       const g = gSnap.data();
       const count = g.memberCount ?? 0;
@@ -279,7 +300,10 @@ router.post("/groups/join", verifyToken, async (req, res) => {
         // [11/5 포인트] 주중 가입 = 그 주는 대기 (점수 없음 · 벌금 없음 · 순위·벌금통 제외).
         // 다음 월요일이 되면 waitingWeek 가 지난 주라 저절로 참가 (1,000점). 재가입도 똑같이 대기
         waitingWeek: weekKey(now),
+        // [12/4] 가입하면서 건 선물 — 가입과 등록을 한 트랜잭션으로
+        ...firstGiftFields(giftRef.id, weekKey(now), now),
       });
+      tx.set(giftRef, newGiftDoc({ ownerId: userId, ownerNickname: displayName, name: gift.name, price: gift.price, now }));
       tx.update(gRef, { memberCount: count + 1 });
       tx.set(
         userRef(userId),
@@ -289,7 +313,7 @@ router.post("/groups/join", verifyToken, async (req, res) => {
 
       return {
         status: 201,
-        body: { status: "ok", groupId: gid, memberCount: count + 1 },
+        body: { status: "ok", groupId: gid, memberCount: count + 1, giftRegistered: true },
         groupName: g.name || "그룹",
       };
     });

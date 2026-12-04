@@ -35,8 +35,7 @@ const { groupsRef, membersRef } = require("./groups");
 
 const router = express.Router();
 
-const NAME_MAX = 30;
-const PRICE_MAX = 9999999;
+const { NAME_MAX, PRICE_MAX, parseGift, newGiftDoc, firstGiftFields } = require("../utils/giftRules");
 const KEEP_RECEIVED_MS = 7 * 24 * 60 * 60 * 1000; // 전달 완료된 선물은 7일 동안 목록에 남긴다
 
 const giftsRef = (gid) => groupsRef().doc(gid).collection("gifts");
@@ -119,15 +118,10 @@ router.post("/groups/:gid/gifts", verifyToken, async (req, res) => {
     const { gid } = req.params;
     if (badGid(gid)) return res.status(400).json({ error: "groupId 가 잘못되었습니다" });
 
-    const body = req.body || {};
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    const price = body.price;
-    if (name.length < 1 || name.length > NAME_MAX) {
-      return res.status(400).json({ error: `선물 이름은 1~${NAME_MAX}자로 적어 주세요` });
-    }
-    if (typeof price !== "number" || !Number.isInteger(price) || price < 1 || price > PRICE_MAX) {
-      return res.status(400).json({ error: "가격은 1~9,999,999 사이 숫자로 적어 주세요" });
-    }
+    // 값 검사는 가입 · 그룹 만들기와 같은 기준 (utils/giftRules.js). 여기선 gift 로 감싸지 않고 본문에 바로 온다
+    const parsed = parseGift(req.body || {});
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const { name, price } = parsed;
 
     const now = Date.now();
     const mRef = membersRef(gid).doc(userId);
@@ -149,15 +143,11 @@ router.post("/groups/:gid/gifts", verifyToken, async (req, res) => {
       }
       // 새로 걸기
       const ref = giftsRef(gid).doc(`g_${giftsRef(gid).doc().id}`);
-      const g = {
-        ownerId: userId, ownerNickname: nickname, name, price, status: "open",
-        buyerId: null, buyerNickname: null, createdAt: now, soldAt: null, receivedAt: null, ownerLeft: false,
-      };
+      const g = newGiftDoc({ ownerId: userId, ownerNickname: nickname, name, price, now });
       tx.set(ref, g);
       const first = !m.giftRegistered;
-      const upd = { openGiftId: ref.id };
-      // 처음 걸 때만 — 이번 주에 걸었으니 대기 중이던 사람은 다음 월요일부터 참가
-      if (first) Object.assign(upd, { giftRegistered: true, giftWeek: points.weekKey(now), giftRegisteredAt: now });
+      // 처음 걸 때만 giftRegistered · giftWeek — 이번 주에 걸었으니 대기 중이던 사람은 다음 월요일부터 참가
+      const upd = first ? firstGiftFields(ref.id, points.weekKey(now), now) : { openGiftId: ref.id };
       tx.update(mRef, upd);
       return { giftId: ref.id, gift: g, created: true, first };
     });

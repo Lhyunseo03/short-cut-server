@@ -27,6 +27,7 @@ const { verifyToken } = require("../middleware/auth");
 const { sendDataToOtherDevices } = require("../utils/fcm");
 const { toKSTDateString } = require("../utils/time");
 const { isValidDeviceId } = require("./devices");
+const modeUtil = require("../utils/mode"); // [12/4] 모드 예약 (§12)
 // [7주차] 로그아웃을 그룹에 알린다 (G11)
 const { pushToGroup } = require("../utils/groupPush");
 const { resolveDisplayName } = require("../utils/nickname");
@@ -356,43 +357,54 @@ async function notifyLogout(userId, deviceName) {
 }
 
 // ═════════════════════════════════════════════════════════════
-// POST /mode  { deviceId, mode: "normal" | "hard" }   — 6주차 (정은 10/4 요청)
+// POST /mode  { deviceId, mode: "normal" | "hard" }   — 6주차 (정은 10/4 요청), 12/4 동작 변경 (POINTS_API.md §12)
+// POST /mode/reserve  { deviceId, mode: "normal" }     — 12/4 신규
 // ═════════════════════════════════════════════════════════════
 // 일반/하드 모드는 기기가 아니라 계정 설정이다. 한 기기에서 바꾸면 다른 기기도 따라가야
 // "하드 모드는 폰에만 걸고 태블릿에서 본다" 는 우회가 안 된다.
-// 저장: users/{uid}.appMode · appModeAt. 다른 기기는 GET /sync 응답의 appMode 로 받는다.
-router.post("/mode", verifyToken, async (req, res) => {
+// [12/4] 하드 → 일반은 바로 안 바뀐다. 다음 주 월요일 00:00 KST 로 예약된다 (utils/mode.js).
+//   · /mode hard            바로 하드, 걸려 있던 예약 취소
+//   · /mode normal          지금 하드면 예약으로 처리 (옛 앱으로 우회하지 못하게), 지금 일반이면 그대로
+//   · /mode/reserve normal  지금 하드면 예약, 이미 일반이면 아무 일도 안 함
+// 응답 · /sync 에 appMode · pendingMode · pendingModeAt (값이 없어도 null 로 꼭 넣는다).
+async function handleMode(req, res, { reserveOnly }) {
   try {
     const userId = req.userId;
-    const { deviceId, mode } = req.body;
+    const { deviceId, mode } = req.body || {};
 
     if (!isValidDeviceId(deviceId)) {
       return res.status(400).json({ error: "deviceId 형식이 잘못되었습니다" });
     }
-    if (mode !== "normal" && mode !== "hard") {
-      return res
-        .status(400)
-        .json({ error: 'mode 는 "normal" 또는 "hard" 여야 합니다' });
+    if (reserveOnly ? mode !== "normal" : mode !== "normal" && mode !== "hard") {
+      return res.status(400).json({
+        error: reserveOnly ? 'mode 는 "normal" 이어야 합니다' : 'mode 는 "normal" 또는 "hard" 여야 합니다',
+      });
     }
 
     const now = Date.now();
-    await userRef(userId).set(
-      { appMode: mode, appModeAt: now },
-      { merge: true },
-    );
+    const out = await modeUtil.changeMode(userId, mode, now);
 
     logger.success(
-      `mode 저장 — userId: ${userId}, device: ${deviceId}, ${mode}`,
+      `mode ${reserveOnly ? "예약 요청" : "저장"} — userId: ${userId}, device: ${deviceId}, 요청 ${mode} → 지금 ${out.appMode}` +
+        (out.pendingMode ? `, 예약 ${out.pendingMode} (${toKSTDateString(out.pendingModeAt)} 부터)` : ""),
     );
-    res.json({ status: "ok", appMode: mode, appModeAt: now });
+    res.json({
+      status: "ok",
+      appMode: out.appMode,
+      pendingMode: out.pendingMode,
+      pendingModeAt: out.pendingModeAt,
+      appModeAt: now,
+    });
 
-    // 지금 쇼츠를 보고 있는 다른 기기가 바로 /sync 해서 새 모드를 받게 깨운다
-    sendDataToOtherDevices(userId, deviceId, "COUNT_UPDATED");
+    // 지금 쇼츠를 보고 있는 다른 기기가 바로 /sync 해서 새 모드 · 예약을 받게 깨운다 (바뀐 게 있을 때만)
+    if (out.action !== "none") sendDataToOtherDevices(userId, deviceId, "COUNT_UPDATED");
   } catch (err) {
     logger.error(`mode 저장 실패 — ${err.message}`);
     res.status(500).json({ error: err.message });
   }
-});
+}
+router.post("/mode", verifyToken, (req, res) => handleMode(req, res, { reserveOnly: false }));
+router.post("/mode/reserve", verifyToken, (req, res) => handleMode(req, res, { reserveOnly: true }));
 
 // HOURLY_TTL_MS 는 sync.js 도 쓴다 (읽을 때 만료된 시간당 단계를 -1 로 내리기 위해).
 // 두 곳에 같은 숫자를 적으면 한쪽만 고쳐서 어긋나므로 여기서 내보낸다.

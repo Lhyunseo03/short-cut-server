@@ -51,6 +51,8 @@ const { toKSTDateString } = require("../utils/time");
 const { settle } = require("./proposals");
 // 11/5 포인트 — 점수 · 벌금통 · 지난주 결과
 const points = require("../utils/points");
+// [12/4] 그룹을 만들 때 선물을 같이 건다 (POINTS_API.md §11-7)
+const { parseGift, newGiftDoc, firstGiftFields, GIFT_REQUIRED_ERROR } = require("../utils/giftRules");
 
 // 그룹 문서에 적용 시각이 지난 pendingGoal 이 있으면 적용하고 다시 읽는다.
 // sweeper(1분)를 기다리지 않고 월요일 0시 직후 첫 조회부터 새 한도가 보이게.
@@ -169,6 +171,9 @@ router.post("/groups", verifyToken, async (req, res) => {
 
     const bad = validateCreate(req.body);
     if (bad) return res.status(400).json(bad);
+    // [12/4] 선물 필수 — 없거나 형식이 틀리면 그룹을 만들지 않는다 (§11-7)
+    const gift = parseGift(req.body.gift);
+    if (gift.error) return res.status(400).json({ error: GIFT_REQUIRED_ERROR });
 
     const { name, description, goal, approvalRate, maxMembers, nickname } =
       req.body;
@@ -193,6 +198,7 @@ router.post("/groups", verifyToken, async (req, res) => {
       (await resolveDisplayName(userId));
 
     const gRef = groupsRef().doc(); // 문서 ID 자동 생성
+    const giftRef = gRef.collection("gifts").doc(`g_${gRef.collection("gifts").doc().id}`);
     const batch = db.batch();
 
     batch.set(gRef, {
@@ -222,7 +228,10 @@ router.post("/groups", verifyToken, async (req, res) => {
       // [11/11] 만든 사람도 첫 주는 대기 (POINTS_API.md §6) — 첫 주는 전원 연습 주간,
       // 첫 월요일 00:05 에 다 같이 1,000점으로 시작. 안 그러면 첫 주에 혼자 벌금 내고 혼자 받고 혼자 1등
       waitingWeek: points.weekKey(now),
+      // [12/4] 만들면서 건 선물 — 다음 월요일부터 참가
+      ...firstGiftFields(giftRef.id, points.weekKey(now), now),
     });
+    batch.set(giftRef, newGiftDoc({ ownerId: userId, ownerNickname: displayName, name: gift.name, price: gift.price, now }));
 
     // merge: true — users/{uid} 문서에는 blockUntil · lastShownMilestone 등이 이미 있다.
     batch.set(
@@ -237,7 +246,7 @@ router.post("/groups", verifyToken, async (req, res) => {
       `그룹 생성 — gid: ${gRef.id}, name: ${name.trim()}, by: ${userId}`,
     );
     const created = await gRef.get();
-    res.status(201).json({ status: "ok", group: toGroupSummary(created) });
+    res.status(201).json({ status: "ok", groupId: gRef.id, group: toGroupSummary(created), giftRegistered: true });
   } catch (err) {
     logger.error(`그룹 생성 실패 — ${err.message}`);
     res.status(500).json({ error: err.message });

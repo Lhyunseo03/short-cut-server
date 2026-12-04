@@ -18,6 +18,7 @@ const { HOURLY_TTL_MS } = require("./intervention");
 const { normalizeNickname } = require("../utils/nickname");
 const { readLimits } = require("../utils/limits");
 const presence = require("../utils/presence");
+const modeUtil = require("../utils/mode"); // [12/4] 모드 예약 (POINTS_API.md §12)
 const {
   isValidDeviceId,
   countActiveDevices,
@@ -168,11 +169,12 @@ router.get("/sync", verifyToken, async (req, res) => {
     const now = Date.now();
 
     // 세 조회는 서로 무관하므로 동시에 실행. 순서대로 await 하면 응답이 3배 느려진다.
-    const [counts, state, deviceCount, limits] = await Promise.all([
+    const [counts, state, deviceCount, limits, mode] = await Promise.all([
       computeCounts(userId, deviceId, now),
       readInterventionState(userId, toKSTDateString(now)),
       countActiveDevices(userId),
       readLimits(userId, now), // 예약 시각이 지났으면 여기서 승격된다
+      modeUtil.readMode(userId, now), // [12/4] 모드 예약(하드 → 일반)도 시각이 지났으면 여기서 적용 (§12)
     ]);
 
     // 이 기기가 "방금 sync 했다" 고 기록 → COUNT_UPDATED 수신 자격(최근 2분)의 근거.
@@ -206,7 +208,10 @@ router.get("/sync", verifyToken, async (req, res) => {
       // [6주차] 아래 셋은 저장된 적이 없으면 null — 앱은 null 이면 로컬 값을 그대로 둔다
       // [10/25] 닉네임이 없으면 키를 안 보낸다 (null → 앱에서 "null" 글자가 되는 문제)
       ...(state.nickname ? { nickname: state.nickname } : {}),
-      appMode: state.appMode, // "normal" | "hard" | null
+      appMode: mode.appMode, // "normal" | "hard" | null
+      // [12/4] 다음 주 월요일부터 일반으로 바뀌는 예약. 없어도 null 로 키는 꼭 넣는다 (앱이 키가 있으면 서버 값을 따름)
+      pendingMode: mode.pendingMode, // "normal" | null
+      pendingModeAt: mode.pendingModeAt, // ms | null
       limits: limits
         ? {
             hourlyLimit: limits.hourlyLimit,
