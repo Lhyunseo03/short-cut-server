@@ -11,6 +11,7 @@
 //     status       "open"(걸려 있음) → "sold"(팔림, 전달 전) → "received"(받았어요)
 //     buyerId · buyerNickname · createdAt · soldAt · receivedAt
 //     ownerLeft    건 사람이 전달 전에 탈퇴했으면 true
+//     buyerLeft    산 사람이 받기 전에 탈퇴했으면 true — 목록에 안 나온다 (12/5)
 //   groups/{gid}/members/{uid}
 //     giftRegistered  선물을 한 번이라도 걸었나 (true 가 되면 계속 true)
 //     giftWeek        처음 건 주 — 대기 중이던 사람은 그 다음 주 월요일부터 참가 (utils/points.js isWaiting)
@@ -94,7 +95,8 @@ router.get("/groups/:gid/gifts", verifyToken, async (req, res) => {
 
     const rows = snap.docs
       .map((d) => ({ id: d.id, g: d.data() }))
-      .filter(({ g }) => g.status === "open" || g.status === "sold" || (g.status === "received" && now - (g.receivedAt || 0) < KEEP_RECEIVED_MS));
+      // [12/5] 산 사람이 받기 전에 탈퇴한 선물(buyerLeft)은 "주고받는 중" 에서 뺀다
+      .filter(({ g }) => g.status === "open" || (g.status === "sold" && !g.buyerLeft) || (g.status === "received" && now - (g.receivedAt || 0) < KEEP_RECEIVED_MS));
     const names = await namesFor(rows.map((r) => r.g));
     // 걸려 있는 것 → 주고받는 중 → 전달 완료, 같은 상태면 최근 것부터
     const order = { open: 0, sold: 1, received: 2 };
@@ -272,15 +274,31 @@ router.post("/groups/:gid/gifts/:giftId/received", verifyToken, async (req, res)
 // ─────────────────────────────────────────────────────────────
 // 탈퇴 뒤처리 (routes/invites.js leaveGroup 이 부른다)
 //   내가 건 열린 선물 → 삭제. 팔렸는데 아직 안 준 선물 → ownerLeft: true 로 남긴다.
+//   내가 샀는데 아직 안 받은 선물 → buyerLeft: true (목록에서 빠진다, 12/5).
 //   마지막 멤버가 나가 그룹이 사라졌으면 선물도 전부 지운다.
 // ─────────────────────────────────────────────────────────────
 async function onMemberLeft(gid, userId, groupDeleted = false) {
-  const snap = groupDeleted ? await giftsRef(gid).get() : await giftsRef(gid).where("ownerId", "==", userId).get();
+  if (groupDeleted) {
+    const all = await giftsRef(gid).get();
+    await Promise.all(all.docs.map((d) => d.ref.delete()));
+    return all.size;
+  }
+  // 내가 건 선물 · 내가 산 선물을 따로 찾는다 (조건이 하나씩이라 색인이 필요 없다)
+  const [owned, bought] = await Promise.all([
+    giftsRef(gid).where("ownerId", "==", userId).get(),
+    giftsRef(gid).where("buyerId", "==", userId).get(),
+  ]);
   const jobs = [];
-  snap.forEach((d) => {
+  owned.forEach((d) => {
     const g = d.data();
-    if (groupDeleted || g.status === "open") jobs.push(d.ref.delete());
+    if (g.status === "open") jobs.push(d.ref.delete());
     else if (g.status === "sold" && !g.ownerLeft) jobs.push(d.ref.update({ ownerLeft: true }));
+  });
+  // [12/5] 산 사람이 받기 전에 나갔다 → 받았어요 를 누를 사람이 없으니 목록에서 뺀다 (buyerLeft).
+  //   문서는 기록으로 남기고, 포인트는 돌려주지 않는다. 판 사람은 팔린 순간부터 새 선물을 걸 수 있어서 막히는 건 없다
+  bought.forEach((d) => {
+    const g = d.data();
+    if (g.status === "sold" && !g.buyerLeft) jobs.push(d.ref.update({ buyerLeft: true, buyerLeftAt: Date.now() }));
   });
   if (jobs.length) await Promise.all(jobs);
   return jobs.length;
