@@ -23,6 +23,7 @@ const points = require("./points");
 const presence = require("./presence");
 const { resolveDisplayNames } = require("./nickname");
 const { pushToUsers } = require("./groupPush");
+const giftLeave = require("./giftLeave");
 
 const SETTLE_DELAY_MS = 5 * 60 * 1000; // 00:05
 
@@ -267,6 +268,8 @@ async function runDue(now = Date.now(), { force = false } = {}) {
       const g = doc.data();
       // [11/19] 과거 수상분 → 적립 포인트 (한 번만). 아래 정산보다 **먼저** 해야 두 번 세지 않는다
       if (!g.savedBackfillAt) await backfillSaved(doc.id, now);
+      // [12/5] 한쪽이 나간 채 남아 있던 "주고받는 중" 선물 정리 (한 번만, POINTS_API.md §11-8)
+      if (!g.giftCleanupAt) await giftLeave.cleanupOnce(doc.id, now);
       let d = g.lastSettledDate;
       if (!d) {
         // 처음 보는 그룹 — 기준점(이 날까지는 정산 끝)을 찍는다.

@@ -43,6 +43,8 @@ const { pushToGroup } = require("../utils/groupPush");
 const groupStats = require("../utils/groupStats");
 const { onMemberLeft } = require("./proposals");
 const { weekKey } = require("../utils/week");
+// [12/5] 탈퇴할 때 주고받는 중인 선물 정리 — 환불 · 삭제를 탈퇴와 한 트랜잭션으로 (POINTS_API.md §11-8)
+const giftLeave = require("../utils/giftLeave");
 
 const router = express.Router();
 
@@ -369,7 +371,12 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
     const count = gSnap.exists ? (gSnap.data().memberCount ?? 1) : 1;
     const left = Math.max(0, count - 1);
 
+    // [12/5] 내가 낀 선물 읽기 (쓰기 전에). 마지막 멤버라 그룹이 사라질 때는 필요 없다 — 선물은 뒤에서 통째로 지운다
+    const giftPlan = left === 0 ? null : await giftLeave.planLeave(tx, gid, userId);
+
     tx.delete(mRef); // 주간 점수 · 적립 포인트도 같이 사라진다
+    // 판 선물은 산 사람에게 환불하고 삭제, 산 선물은 삭제, 걸어 둔 선물도 삭제 — 탈퇴와 같이 성공하거나 같이 실패한다
+    if (giftPlan) giftPlan.apply(tx);
     if (gSnap.exists) {
       if (left === 0)
         tx.delete(gRef); // 마지막 한 명 → 그룹도 정리
@@ -392,15 +399,20 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
         groupDeleted: left === 0,
       },
       groupName: nameSnap || "그룹",
+      giftNotices: giftPlan ? giftPlan.notices : [],
     };
   });
 
   if (result.status >= 400) return result;
 
-  // [11/19] 선물 정리 (POINTS_API.md §11-1) — 걸어 둔 선물은 지우고, 팔렸는데 아직 안 준 선물은 ownerLeft 표시
-  await require("./gifts").onMemberLeft(gid, userId, result.body.groupDeleted).catch((err) =>
-    logger.error(`탈퇴 선물 정리 실패 — gid: ${gid}, ${err.message}`),
-  );
+  // 마지막 멤버가 나가 그룹이 사라졌으면 남은 선물을 전부 지운다. 그 밖의 정리는 위 트랜잭션에서 끝났다 (12/5, §11-8)
+  if (result.body.groupDeleted) {
+    await require("./gifts").onMemberLeft(gid, userId, true).catch((err) =>
+      logger.error(`탈퇴 선물 정리 실패 — gid: ${gid}, ${err.message}`),
+    );
+  }
+  // 환불받은 사람 · 거래가 끝난 판 사람에게 알림 (GIFT_REFUNDED · GIFT_RETURNED)
+  giftLeave.sendNotices(gid, result.groupName, userId, result.giftNotices);
 
   logger.info(
     `그룹 ${reason} — gid: ${gid}, user: ${userId}` +

@@ -480,8 +480,17 @@ data message: `{ type, groupId, groupName, title, body, sentAt, ...extra }` — 
 - `body`: 메시지 있을 때 `OO 님이 메시지를 보냈어요 "내용"` / 없을 때 `OO 님이 알림을 보냈어요. 잠깐 쉬어 볼까요?` ("최근 1시간 N개" 는 뺌)
 - 409 문구: `지금은 알림을 보낼 수 없어요 (시간당 한도를 넘고 있을 때만)` ("넛지" → "알림")
 
-## 16. 산 사람이 받기 전에 탈퇴한 선물 (12/5)
+## 16. 주고받기 전에 한쪽이 그룹을 나갈 때 (12/5 — POINTS_API.md §11-8)
 
-- 산 사람이 "받았어요" 를 누르기 전에 그룹을 나가면(계정 삭제 포함) 그 선물에 `buyerLeft: true` 를 적고, `GET /groups/{gid}/gifts` 목록에서 뺀다.
-- 문서는 지우지 않는다. 적립 포인트는 돌려주지 않는다. 판 사람은 팔린 순간부터 새 선물을 걸 수 있다.
+대상은 나가는 사람이 낀 `sold` 선물(팔렸는데 아직 "받았어요" 를 안 누른 것). `received` 는 건드리지 않는다. 계정 삭제로 빠질 때도 같다.
 
+| 나가는 사람 | 처리 |
+|---|---|
+| 판 사람 | 산 사람의 `savedPoints += price` (환불) → 선물 삭제 → 산 사람에게 FCM `GIFT_REFUNDED` |
+| 산 사람 | 선물 삭제 (다시 열지 않는다, 환불 없음) → 판 사람에게 FCM `GIFT_RETURNED` |
+
+- 탈퇴와 한 트랜잭션 (`utils/giftLeave.js`). 걸어 둔 열린 선물 삭제도 같은 트랜잭션.
+- 마지막 멤버가 나가 그룹이 사라질 때는 선물을 통째로 지우고 알림은 없다.
+- FCM data: `GIFT_REFUNDED` — `giftName`, `ownerNickname`(나간 사람), `price`, `savedPoints`(환불 뒤 적립) / `GIFT_RETURNED` — `giftName`, `buyerNickname`(나간 사람). `title` 은 `그룹이름 · 선물`.
+- `ownerLeft` 는 더 쓰지 않는다. 잠깐 쓰던 `buyerLeft`(목록에서 숨김)도 삭제로 바뀌었다.
+- 이 규칙 전에 한쪽이 나간 채 남아 있던 `sold` 선물은 서버가 켜질 때 그룹마다 한 번 같은 규칙으로 정리한다 (`groups.giftCleanupAt`, 알림 없음).

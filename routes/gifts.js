@@ -10,8 +10,7 @@
 //     name (1~30자) · price (1~9,999,999, 적립 포인트)
 //     status       "open"(걸려 있음) → "sold"(팔림, 전달 전) → "received"(받았어요)
 //     buyerId · buyerNickname · createdAt · soldAt · receivedAt
-//     ownerLeft    건 사람이 전달 전에 탈퇴했으면 true
-//     buyerLeft    산 사람이 받기 전에 탈퇴했으면 true — 목록에 안 나온다 (12/5)
+//     ownerLeft · buyerLeft   옛 표시 (12/5 부터 안 씀 — 한쪽이 나가면 그 선물을 지운다. utils/giftLeave.js)
 //   groups/{gid}/members/{uid}
 //     giftRegistered  선물을 한 번이라도 걸었나 (true 가 되면 계속 true)
 //     giftWeek        처음 건 주 — 대기 중이던 사람은 그 다음 주 월요일부터 참가 (utils/points.js isWaiting)
@@ -273,35 +272,15 @@ router.post("/groups/:gid/gifts/:giftId/received", verifyToken, async (req, res)
 
 // ─────────────────────────────────────────────────────────────
 // 탈퇴 뒤처리 (routes/invites.js leaveGroup 이 부른다)
-//   내가 건 열린 선물 → 삭제. 팔렸는데 아직 안 준 선물 → ownerLeft: true 로 남긴다.
-//   내가 샀는데 아직 안 받은 선물 → buyerLeft: true (목록에서 빠진다, 12/5).
-//   마지막 멤버가 나가 그룹이 사라졌으면 선물도 전부 지운다.
+//   마지막 멤버가 나가 그룹이 사라졌을 때 선물을 전부 지운다.
+//   [12/5] 그 밖의 정리(걸어 둔 선물 삭제 · 판 사람이 나가면 환불 · 산 사람이 나가면 삭제)는
+//   탈퇴와 한 트랜잭션이어야 해서 utils/giftLeave.js 로 옮겼다 (POINTS_API.md §11-8).
 // ─────────────────────────────────────────────────────────────
 async function onMemberLeft(gid, userId, groupDeleted = false) {
-  if (groupDeleted) {
-    const all = await giftsRef(gid).get();
-    await Promise.all(all.docs.map((d) => d.ref.delete()));
-    return all.size;
-  }
-  // 내가 건 선물 · 내가 산 선물을 따로 찾는다 (조건이 하나씩이라 색인이 필요 없다)
-  const [owned, bought] = await Promise.all([
-    giftsRef(gid).where("ownerId", "==", userId).get(),
-    giftsRef(gid).where("buyerId", "==", userId).get(),
-  ]);
-  const jobs = [];
-  owned.forEach((d) => {
-    const g = d.data();
-    if (g.status === "open") jobs.push(d.ref.delete());
-    else if (g.status === "sold" && !g.ownerLeft) jobs.push(d.ref.update({ ownerLeft: true }));
-  });
-  // [12/5] 산 사람이 받기 전에 나갔다 → 받았어요 를 누를 사람이 없으니 목록에서 뺀다 (buyerLeft).
-  //   문서는 기록으로 남기고, 포인트는 돌려주지 않는다. 판 사람은 팔린 순간부터 새 선물을 걸 수 있어서 막히는 건 없다
-  bought.forEach((d) => {
-    const g = d.data();
-    if (g.status === "sold" && !g.buyerLeft) jobs.push(d.ref.update({ buyerLeft: true, buyerLeftAt: Date.now() }));
-  });
-  if (jobs.length) await Promise.all(jobs);
-  return jobs.length;
+  if (!groupDeleted) return 0; // [12/5] 나머지 정리는 탈퇴 트랜잭션 안에서 한다 (utils/giftLeave.js)
+  const all = await giftsRef(gid).get();
+  await Promise.all(all.docs.map((d) => d.ref.delete()));
+  return all.size;
 }
 
 module.exports = { router, giftsRef, onMemberLeft, NAME_MAX, PRICE_MAX };
