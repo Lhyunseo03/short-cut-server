@@ -1,37 +1,20 @@
-// ─────────────────────────────────────────────────────────────
-// routes/groups.js — 그룹 만들기 / 내 그룹 목록 / 그룹 상세 (제안서 G1~G3)
-//s
-// 1단계 범위: 그룹의 "뼈대"만. 초대·가입·탈퇴는 2단계, 랭킹·현황은 3단계.
-//
-// Firestore 경로
-//   groups/{gid}
-//     name          그룹 이름 (1~30자)
-//     description   그룹 설명 — 초대받은 사람이 가입 전에 보는 글 (0~200자)
-//     goal          { dailyLimit, hourlyLimit }  ← 이름 확정 (9/25 정은과 합의)
-//     approvalRate  안건 통과에 필요한 찬성률 % (G9. 생성 시 정하고 이후 투표로만 변경)
-//     maxMembers    정원 (기본 10 — NFR 상 status 집계 비용 때문에 상한을 둠)
-//     memberCount   현재 인원. members 를 매번 세지 않으려고 캐시해 둔 값
-//     createdBy     만든 사람 uid. **관리자가 아니다** — 표시용일 뿐 (G9 무관리자 모델)
-//     createdAt     생성 시각(ms)
-//
-//   groups/{gid}/members/{userId}
-//     userId        문서 ID 와 같음 (나중에 collectionGroup 질의를 쓸 때를 대비해 필드로도 둠)
-//     displayName   가입 시점의 구글 계정 이름 (앱은 아무것도 안 보냄 — 서버가 꺼냄)
-//     joinedAt      가입 시각(ms)
-//     todayCount      \
-//     lastHourCount   |  3단계에서 채우는 캐시. 지금은 0 으로 만들어만 둔다.
-//     countsUpdatedAt |  (10명 × 30초마다 userLogs 집계는 NFR 2초를 못 지킴)
-//     lastSeenAt      /
-//
-//   users/{uid}.groupIds : [gid, ...]
-//     "내가 속한 그룹"을 찾기 위한 역방향 색인.
-//     collectionGroup('members') 질의를 쓰면 복합 색인을 따로 등록해야 하는데,
-//     한 사람이 드는 그룹 수가 많아야 몇 개라서 배열 하나로 충분하다.
-//     arrayUnion / arrayRemove 로만 건드린다 (동시 수정에도 안전).
-//
-// ※ 관리자 개념이 없다 (G9). 그래서 이 파일에는 "권한 검사"가 없고,
-//   대신 "그 그룹의 멤버인가?" 만 본다. 규칙 변경은 5~6주차의 투표로 처리한다.
-// ─────────────────────────────────────────────────────────────
+// 그룹 만들기 / 목록 / 상세 / 현황 / 구성원 통계
+// groups/{gid}
+//   name          그룹 이름 (1~30자)
+//   description   그룹 설명 (0~200자)
+//   goal          { dailyLimit, hourlyLimit } 그룹 한도
+//   approvalRate  한도 변경 투표의 찬성률 (%)
+//   maxMembers    정원 (기본 10)
+//   memberCount   현재 인원
+//   createdBy     만든 사람 uid (관리자는 아님)
+//   createdAt     만든 시각(ms)
+// groups/{gid}/members/{userId}
+//   displayName   가입할 때의 구글 계정 이름
+//   joinedAt      가입 시각(ms)
+//   (포인트, 선물 관련 필드는 utils/points.js 참고)
+// users/{uid}.groupIds
+//   내가 속한 그룹 목록. arrayUnion / arrayRemove 로만 바꾼다.
+// 관리자가 없어서 권한 검사는 '이 그룹 멤버인가'만 한다. 한도는 투표로만 바꾼다.
 
 const express = require("express");
 const { db, admin } = require("../utils/firebase");
@@ -44,14 +27,14 @@ const {
   resolveDisplayName,
   resolveDisplayNames,
 } = require("../utils/nickname");
-// 6주차 — 그룹 화면 숫자 (오늘 합계 · 최근 1시간 · 마지막 스크롤 · 마지막 접속)
+// 그룹 화면 숫자 (오늘 합계, 최근 1시간, 마지막 스크롤, 마지막 접속)
 const groupStats = require("../utils/groupStats");
 const { toKSTDateString } = require("../utils/time");
-// 9주차 — 월요일 한도 적용이 지났으면 읽기 전에 처리 (routes/proposals.js)
+// 월요일 한도 적용이 지났으면 읽기 전에 처리 (routes/proposals.js)
 const { settle } = require("./proposals");
-// 11/5 포인트 — 점수 · 벌금통 · 지난주 결과
+// 포인트: 점수, 벌금통, 지난주 결과
 const points = require("../utils/points");
-// [12/4] 그룹을 만들 때 선물을 같이 건다 (POINTS_API.md §11-7)
+// 그룹을 만들 때 선물을 같이 건다 (POINTS_API.md §11-7)
 const { parseGift, newGiftDoc, firstGiftFields, GIFT_REQUIRED_ERROR } = require("../utils/giftRules");
 
 // 그룹 문서에 적용 시각이 지난 pendingGoal 이 있으면 적용하고 다시 읽는다.
@@ -68,7 +51,7 @@ async function freshGroupDoc(gDoc) {
 const router = express.Router();
 
 const MAX_MEMBERS_DEFAULT = 10;
-const MAX_GROUPS_PER_USER = 5; // G1: 한 사람은 그룹 5개까지 (랭킹 집계 비용 상한 — NFR)
+const MAX_GROUPS_PER_USER = 5; // G1: 한 사람은 그룹 5개까지 (랭킹 집계 비용 상한 - NFR)
 const MAX_MEMBERS_LIMIT = 20;
 
 function groupsRef() {
@@ -81,10 +64,8 @@ function userRef(uid) {
   return db.collection("users").doc(uid);
 }
 
-// ─────────────────────────────────────────────────────────────
-// 입력 검증 — 앱이 보낸 값을 그대로 믿지 않는다.
-// 길이 상한을 두는 이유: 문서 크기·화면 깨짐 방지, 그리고 장난 입력 차단.
-// ─────────────────────────────────────────────────────────────
+// 입력 검증 - 앱이 보낸 값을 그대로 믿지 않는다.
+// 길이 상한을 두는 이유: 문서 크기, 화면 깨짐 방지, 그리고 장난 입력 차단.
 function validateCreate(body) {
   const { name, description, goal, approvalRate, maxMembers } = body;
 
@@ -114,7 +95,7 @@ function validateCreate(body) {
       return { error: `goal.${k} 은 1 이상의 정수여야 합니다` };
     }
   }
-  // 시간당 한도가 하루 한도보다 크면 시간당 한도가 영원히 안 걸린다 → 사용자 실수일 가능성이 높다
+  // 시간당 한도가 하루 한도보다 크면 시간당 한도가 영원히 안 걸린다 -> 사용자 실수일 가능성이 높다
   if (hourlyLimit > dailyLimit) {
     return { error: "goal.hourlyLimit 은 dailyLimit 보다 클 수 없습니다" };
   }
@@ -153,25 +134,23 @@ function toGroupSummary(doc) {
     memberCount: d.memberCount ?? 0,
     maxMembers: d.maxMembers ?? MAX_MEMBERS_DEFAULT,
     createdAt: d.createdAt,
-    // 9주차 — 투표로 통과해 다음 주 월요일에 적용될 한도 (없으면 null)
+    // 투표로 통과해 다음 주 월요일에 적용될 한도 (없으면 null)
     pendingGoal: d.pendingGoal ?? null,
     lockedUntil: d.lockedUntil ?? null,
   };
 }
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups   { name, description?, goal:{dailyLimit,hourlyLimit}, approvalRate, maxMembers? }
-// ═════════════════════════════════════════════════════════════
-// 만든 사람은 그 자리에서 첫 멤버가 된다. 그룹만 있고 멤버가 0명인 상태를 만들지 않으려고
-// 그룹 문서 · 멤버 문서 · users.groupIds 세 개를 **배치 하나로** 쓴다.
-// (셋 중 하나만 성공해서 "목록에는 뜨는데 못 들어가는 그룹" 이 생기는 걸 막는다)
+// POST /groups  { name, description?, goal, approvalRate, maxMembers?, gift }
+// 만든 사람이 바로 첫 멤버가 된다.
+// 그룹 문서, 멤버 문서, users.groupIds 를 배치 하나로 써서
+// 일부만 저장되는 일이 없게 한다.
 router.post("/groups", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
 
     const bad = validateCreate(req.body);
     if (bad) return res.status(400).json(bad);
-    // [12/4] 선물 필수 — 없거나 형식이 틀리면 그룹을 만들지 않는다 (§11-7)
+    // 선물 필수 - 없거나 형식이 틀리면 그룹을 만들지 않는다 (§11-7)
     const gift = parseGift(req.body.gift);
     if (gift.error) return res.status(400).json({ error: GIFT_REQUIRED_ERROR });
 
@@ -180,9 +159,9 @@ router.post("/groups", verifyToken, async (req, res) => {
     const now = Date.now();
 
     // 앱이 nickname 을 보내면 users/{uid}.nickname 에 저장하고 그 값을 쓴다.
-    // 안 보냈거나 형식이 이상하면 저장된 닉네임 → 구글 이름 → 이메일 앞부분 순.
+    // 안 보냈거나 형식이 이상하면 저장된 닉네임 -> 구글 이름 -> 이메일 앞부분 순.
     // 닉네임이 이상하다고 그룹 생성을 400 으로 막지는 않는다.
-    // [9주차] 한 사람은 그룹 5개까지 (G1)
+    // 한 사람은 그룹 5개까지
     const uSnap = await userRef(userId).get();
     const myGroups = (uSnap.exists ? uSnap.data().groupIds : null) || [];
     if (myGroups.length >= MAX_GROUPS_PER_USER) {
@@ -219,21 +198,21 @@ router.post("/groups", verifyToken, async (req, res) => {
       userId,
       displayName,
       joinedAt: now,
-      // 3단계 랭킹용 캐시 자리. 지금은 0 — 앱이 null 을 만나 터지지 않게 미리 만들어 둔다.
+      // 3단계 랭킹용 캐시 자리. 지금은 0 - 앱이 null 을 만나 터지지 않게 미리 만들어 둔다.
       todayCount: 0,
       lastHourCount: 0,
       lastScrollAt: null,
       countsUpdatedAt: now,
       lastSeenAt: now,
-      // [11/11] 만든 사람도 첫 주는 대기 (POINTS_API.md §6) — 첫 주는 전원 연습 주간,
+      // 만든 사람도 첫 주는 대기 (POINTS_API.md §6) - 첫 주는 전원 연습 주간,
       // 첫 월요일 00:05 에 다 같이 1,000점으로 시작. 안 그러면 첫 주에 혼자 벌금 내고 혼자 받고 혼자 1등
       waitingWeek: points.weekKey(now),
-      // [12/4] 만들면서 건 선물 — 다음 월요일부터 참가
+      // 만들면서 건 선물 - 다음 월요일부터 참가
       ...firstGiftFields(giftRef.id, points.weekKey(now), now),
     });
     batch.set(giftRef, newGiftDoc({ ownerId: userId, ownerNickname: displayName, name: gift.name, price: gift.price, now }));
 
-    // merge: true — users/{uid} 문서에는 blockUntil · lastShownMilestone 등이 이미 있다.
+    // merge: true - users/{uid} 문서에는 blockUntil, lastShownMilestone 등이 이미 있다.
     batch.set(
       userRef(userId),
       { groupIds: admin.firestore.FieldValue.arrayUnion(gRef.id) },
@@ -253,11 +232,8 @@ router.post("/groups", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups — 내가 속한 그룹 목록
-// ═════════════════════════════════════════════════════════════
-// users/{uid}.groupIds 를 읽고 그 문서들만 가져온다.
-// getAll 로 한 번에 읽어서 왕복 횟수를 줄인다 (그룹 수만큼 순차 get 하면 느리다).
+// GET /groups - 내가 속한 그룹 목록
+// users/{uid}.groupIds 를 읽고 getAll 로 한 번에 가져온다.
 router.get("/groups", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -270,29 +246,29 @@ router.get("/groups", verifyToken, async (req, res) => {
     }
 
     const rawDocs = await db.getAll(...ids.map((id) => groupsRef().doc(id)));
-    // [9주차] 월요일 적용이 지난 그룹은 적용 후 다시 읽는다 — 앱이 여기서 그룹 한도를 받아 저장하므로
+    // 월요일 적용이 지난 그룹은 적용 후 다시 읽는다 - 앱이 여기서 그룹 한도를 받아 저장하므로
     const docs = await Promise.all(
       rawDocs.map((d) => (d.exists ? freshGroupDoc(d) : d)),
     );
 
-    // [6주차] 그룹 카드의 "내 오늘 카운트" — 모든 기기 합계. 그룹마다 같은 값이라 한 번만 센다
+    // 그룹 카드의 "내 오늘 카운트" - 모든 기기 합계. 그룹마다 같은 값이라 한 번만 센다
     const now = Date.now();
     const { todayCount } = await groupStats.liveCounts(userId, now);
 
-    // [11/5] 그룹마다 내 이번 주 점수. 대기 중이면 null — **키는 꼭 넣는다** (앱이 "키 있고 null" = 대기로 읽음)
+    // 그룹마다 내 이번 주 점수. 대기 중이면 null - 키는 꼭 넣는다 (앱이 "키 있고 null" = 대기로 읽음)
     const live = docs.filter((d) => d.exists);
     const myMemberDocs = live.length
       ? await db.getAll(...live.map((d) => membersRef(d.id).doc(userId)))
       : [];
     const wk = points.weekKey(now);
 
-    // 이미 사라진 그룹 ID 가 배열에 남아 있을 수 있다 (탈퇴·해체 경합).
+    // 이미 사라진 그룹 ID 가 배열에 남아 있을 수 있다 (탈퇴, 해체 경합).
     // 목록에서 조용히 뺀다.
     const groups = live.map((d, i) => ({
       ...toGroupSummary(d),
       myTodayCount: todayCount,
       myPoints: points.pointsOf(myMemberDocs[i].exists ? myMemberDocs[i].data() : null, wk),
-      mySavedPoints: points.savedOf(myMemberDocs[i].exists ? myMemberDocs[i].data() : null), // [11/19] 적립 포인트
+      mySavedPoints: points.savedOf(myMemberDocs[i].exists ? myMemberDocs[i].data() : null), // 적립 포인트
     }));
     groups.sort((a, b) => b.createdAt - a.createdAt); // 최근 만든 것부터
 
@@ -303,22 +279,20 @@ router.get("/groups", verifyToken, async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────
-// 공통 — 그룹이 있고 내가 멤버인지 확인. 문제가 있으면 { status, error }
-// ─────────────────────────────────────────────────────────────
+// 공통 - 그룹이 있고 내가 멤버인지 확인. 문제가 있으면 { status, error }
 async function loadGroupAsMember(gid, userId) {
   if (typeof gid !== "string" || gid.length === 0 || gid.length > 128) {
     return { status: 400, error: "groupId 가 잘못되었습니다" };
   }
-  // [11/12] 그룹 문서와 내 멤버 문서를 동시에 읽는다 (차례로 읽으면 왕복이 두 번)
+  // 그룹 문서와 내 멤버 문서를 동시에 읽는다 (차례로 읽으면 왕복이 두 번)
   const [raw, meDoc] = await Promise.all([
     groupsRef().doc(gid).get(),
     membersRef(gid).doc(userId).get(),
   ]);
   if (!raw.exists) return { status: 404, error: "존재하지 않는 그룹입니다" };
-  // 멤버 여부 확인 — 관리자 개념이 없으므로 검사는 이것 하나뿐
+  // 멤버 여부 확인 - 관리자 개념이 없으므로 검사는 이것 하나뿐
   if (!meDoc.exists) return { status: 403, error: "이 그룹의 멤버가 아닙니다" };
-  const gDoc = await freshGroupDoc(raw); // 9주차: 월요일 적용이 지났으면 반영
+  const gDoc = await freshGroupDoc(raw); // 월요일 적용이 지났으면 반영
   return { gDoc };
 }
 
@@ -334,7 +308,7 @@ async function namedMembers(gid) {
   snap.forEach((doc) => {
     ids.push(doc.id);
     const m = doc.data();
-    raw[doc.id] = m; // 11/5: 점수 · 대기 계산용 (weekPoints · waitingWeek)
+    raw[doc.id] = m; // 점수, 대기 계산용 (weekPoints, waitingWeek)
     if (m.displayName && m.displayName !== "이름 없음")
       fallbacks[doc.id] = m.displayName;
     joined[doc.id] = m.joinedAt ?? null;
@@ -355,21 +329,16 @@ function withIsMe(rows, userId) {
   return rows.map((r) => ({ ...r, isMe: r.userId === userId }));
 }
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid — 그룹 상세 + 멤버 목록
-// ═════════════════════════════════════════════════════════════
-// 멤버가 아니면 403. 초대 링크로 들어온 사람에게 보여줄 "가입 전 미리보기"는
-// GET /invites/{code} 가 따로 담당한다 (거기선 인원수·설명만 보여준다).
-//
-// 숫자만 내려보낸다 — rank · isOverDaily · lastSeenText 는 앱이 계산한다 (9/25 합의).
-// 6주차부터 todayCount · lastHourCount · lastScrollAt · lastSeenAt 이 **실제 값**이다
-// (예전엔 멤버 문서에 0 으로 만들어 둔 자리였다). 계산은 utils/groupStats.js.
+// GET /groups/:gid - 그룹 상세 + 멤버 목록
+// 멤버가 아니면 403. 가입 전 미리보기는 GET /invites/{code} 가 한다.
+// 서버는 숫자만 주고 순위나 색 같은 표시는 앱이 계산한다.
+// todayCount, lastHourCount 등은 utils/groupStats.js 에서 계산한다.
 router.get("/groups/:gid", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
     const { gid } = req.params;
     const now = Date.now();
-    // [11/12] 멤버 확인 · 멤버 목록 · 벌금통을 동시에 읽는다. 멤버가 아니면 읽은 건 버리고 403
+    // 멤버 확인, 멤버 목록, 벌금통을 동시에 읽는다. 멤버가 아니면 읽은 건 버리고 403
     const [g, members, pot] = await Promise.all([
       loadGroupAsMember(gid, userId),
       namedMembers(gid).catch(() => null),
@@ -382,7 +351,7 @@ router.get("/groups/:gid", verifyToken, async (req, res) => {
       group: toGroupSummary(g.gDoc),
       memberCount: rows.length,
       members: withIsMe(rows, userId),
-      // [11/5] 포인트 — 오늘 벌금통 · 지난주 결과 · 이번 주 월요일
+      // 포인트 - 오늘 벌금통, 지난주 결과, 이번 주 월요일
       pot: pot || (await points.potToday(gid, now)),
       lastWeek: lw ? { weekStart: lw.weekStart, ranking: lw.ranking || [] } : null,
       weekStart: points.weekKey(now),
@@ -394,17 +363,15 @@ router.get("/groups/:gid", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid/status — 그룹 페이지(랭킹) 30초 새로고침용 (G4 · G11)
-// ═════════════════════════════════════════════════════════════
-// 앱 GroupApi.fetchGroupStatus 가 30초마다 부른다. 그룹 요약 없이 숫자만.
-// 같은 그룹을 여러 명이 동시에 열어도 15초 안에는 계산을 다시 하지 않는다.
+// GET /groups/:gid/status - 그룹 화면 새로고침용
+// 앱이 10초마다 부른다. 그룹 설명 없이 숫자만 준다.
+// 같은 그룹은 5초 동안 계산 결과를 재사용한다.
 router.get("/groups/:gid/status", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
     const { gid } = req.params;
     const now = Date.now();
-    // [11/12 부하 테스트] 멤버 확인 · 멤버 목록 · 벌금통을 동시에 읽는다. 멤버가 아니면 읽은 건 버리고 403
+    // 멤버 확인, 멤버 목록, 벌금통을 동시에 읽는다. 멤버가 아니면 읽은 건 버리고 403
     const [g, members, pot] = await Promise.all([
       loadGroupAsMember(gid, userId),
       namedMembers(gid).catch(() => null),
@@ -416,10 +383,10 @@ router.get("/groups/:gid/status", verifyToken, async (req, res) => {
 
     res.json({
       groupId: gid,
-      goal, // 앱이 빨강/초록(일간) · 종(시간당) 판단에 쓴다
+      goal, // 앱이 빨강/초록(일간), 종(시간당) 판단에 쓴다
       date: toKSTDateString(now),
       members: withIsMe(rows, userId),
-      pot: pot || (await points.potToday(gid, now)), // [11/5] 홈 벌금통 30초 갱신 (POINTS_API.md §8 질문 1)
+      pot: pot || (await points.potToday(gid, now)), // 홈 벌금통 30초 갱신 (POINTS_API.md §8 질문 1)
       weekStart: points.weekKey(now),
       serverTime: now,
     });
@@ -429,12 +396,9 @@ router.get("/groups/:gid/status", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid/members/:uid — 구성원 상세 (G5 · G11)
-// ═════════════════════════════════════════════════════════════
-// 오늘 스크롤 수 · 팝업 수 · 최근 1시간, 그리고 기기당 한 줄
-// (마지막 접속 / 마지막 스크롤 / 로그아웃 / 권한 꺼짐).
-// 보는 사람도, 보이는 사람도 이 그룹의 멤버여야 한다.
+// GET /groups/:gid/members/:uid - 구성원 상세
+// 오늘 스크롤 수, 팝업 수, 최근 1시간, 기기별 상태(마지막 접속, 로그아웃, 권한 꺼짐)
+// 보는 사람과 대상 둘 다 이 그룹 멤버여야 한다.
 router.get("/groups/:gid/members/:uid", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -461,7 +425,7 @@ router.get("/groups/:gid/members/:uid", verifyToken, async (req, res) => {
       groupStats.deviceSummary(uid),
       groupStats.todayPopupCount(uid, now),
       userRef(uid).get(),
-      groupStats.lastNDaysCounts(uid, 7, now), // 정은 계약: last7Days
+      groupStats.lastNDaysCounts(uid, 7, now), // 앱 계약: last7Days
     ]);
     const gData = g.gDoc.data();
     const u = uDoc.exists ? uDoc.data() : {};
@@ -509,7 +473,7 @@ router.get("/groups/:gid/members/:uid", verifyToken, async (req, res) => {
         loggedOut: dev.loggedOut,
         loggedOutAt: dev.loggedOutAt,
         devices,
-        // 최근 7일 (오늘 포함) + 그날 그룹 일간 한도 — 상세 화면 막대 7개
+        // 최근 7일 (오늘 포함) + 그날 그룹 일간 한도 - 상세 화면 막대 7개
         last7Days: week.map((d) => ({
           ...d,
           dailyLimit: groupStats.goalOnDate(gData, d.date).dailyLimit,
@@ -524,9 +488,7 @@ router.get("/groups/:gid/members/:uid", verifyToken, async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────
-// 구성원 통계 공통 — 내가 멤버, 대상도 멤버
-// ─────────────────────────────────────────────────────────────
+// 구성원 통계 공통 - 내가 멤버, 대상도 멤버
 async function loadTarget(req) {
   const { gid, uid } = req.params;
   const g = await loadGroupAsMember(gid, req.userId);
@@ -542,11 +504,8 @@ async function loadTarget(req) {
 const DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid/members/:uid/daily?date=YYYY-MM-DD — 그룹원 하루 (11/5, POINTS_API.md §10)
-// ═════════════════════════════════════════════════════════════
-// 개인 /stats/{uid}/daily 와 같은 모양 + 그날 그룹 한도 + 그날 이 그룹 팝업(alert) 시각.
-// (6주차의 ?month= 달력은 앱이 안 써서 지우고 /monthly 로 옮겼다)
+// GET /groups/:gid/members/:uid/daily?date=YYYY-MM-DD - 그룹원 하루 통계
+// 개인 /stats/{uid}/daily 와 같은 모양에 그날 그룹 한도와 그룹 팝업 시각을 더한다.
 router.get("/groups/:gid/members/:uid/daily", verifyToken, async (req, res) => {
   try {
     const t = await loadTarget(req);
@@ -590,9 +549,7 @@ router.get("/groups/:gid/members/:uid/daily", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid/members/:uid/monthly?date=YYYY-MM — 그룹원 달력 (G6, 11/5 §10)
-// ═════════════════════════════════════════════════════════════
+// GET /groups/:gid/members/:uid/monthly?date=YYYY-MM - 그룹원 달력
 // 날짜별 스크롤 합 + 그날 그룹 일간 한도 (투표로 바뀌기 전 날짜는 옛 한도). 미래 날짜는 안 준다.
 router.get("/groups/:gid/members/:uid/monthly", verifyToken, async (req, res) => {
   try {
@@ -615,9 +572,7 @@ router.get("/groups/:gid/members/:uid/monthly", verifyToken, async (req, res) =>
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid/points/history?days=7 — 최근 정산 (11/5, POINTS_API.md §3)
-// ═════════════════════════════════════════════════════════════
+// GET /groups/:gid/points/history?days=7 - 최근 정산
 router.get("/groups/:gid/points/history", verifyToken, async (req, res) => {
   try {
     const g = await loadGroupAsMember(req.params.gid, req.userId);

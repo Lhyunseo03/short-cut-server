@@ -1,37 +1,29 @@
-// ─────────────────────────────────────────────────────────────
-// routes/devices.js — 기기 등록 / 조회 / 삭제 (제안서 D1)
-//
-// Firestore 경로: users/{uid}/devices/{deviceId}
-//   deviceId      설치 단위 UUID (앱이 최초 실행 시 생성 · 앱 데이터 삭제 시 새로 발급)
-//   deviceName    "Galaxy S23" 같은 표시용 — 설정 > Devices 화면
-//   fcmToken      FCM 등록 토큰. null 이면 발송 대상에서 제외
-//   permissionsOk 접근성 / 사용통계 / 오버레이 3개가 모두 켜져 있는지 (G11 표시용)
-//   registeredAt  최초 등록 시각
-//   lastSeenAt    마지막 신호 시각 (register · heartbeat · sync 때 갱신)
-//   lastSyncAt    마지막 GET /sync 시각 — COUNT_UPDATED 수신 자격 판단(최근 2분)
+// 기기 등록 / 조회 / 삭제
+// 경로: users/{uid}/devices/{deviceId}
+//   deviceId      앱 설치마다 하나 (앱이 만든 UUID)
+//   deviceName    설정 화면에 보이는 이름
+//   fcmToken      푸시 토큰. null 이면 안 보냄
+//   permissionsOk 접근성/사용통계/오버레이 권한이 다 켜져 있는지
+//   registeredAt  처음 등록한 시각
+//   lastSeenAt    마지막 신호 시각 (register, heartbeat, sync)
+//   lastSyncAt    마지막 /sync 시각. COUNT_UPDATED 를 보낼지 정할 때 쓴다
 //   loggedOutAt   로그아웃 시각. null 이면 로그인 상태
-//
-// ※ nickname 은 기기가 아니라 사용자 속성이라 여기 저장하지 않는다.
-//    register 요청으로 받되 users/{uid}.nickname 에 쓴다 (utils/nickname.js).
-//
-// ※ 로그아웃해도 문서를 지우지 않고 시각만 찍는다.
-//    G11 의 "Logged out (9/11 23:41)" 표시에 그 시각이 필요하기 때문.
-//    문서가 실제로 사라지는 건 사용자가 설정에서 직접 삭제할 때뿐.
-// ─────────────────────────────────────────────────────────────
+// 닉네임은 기기가 아니라 사용자 것이라 users/{uid}.nickname 에 저장한다.
+// 로그아웃해도 문서는 안 지우고 시각만 적는다 (그룹 화면에 로그아웃 시각을 보여줘야 해서).
 
 const express = require("express");
 const { db } = require("../utils/firebase");
 const logger = require("../utils/logger");
 const { verifyToken } = require("../middleware/auth");
-// 표시 이름은 users/{uid}.nickname 한 곳에 저장한다 (2026-09-28 정은 요청).
+// 표시 이름은 users/{uid}.nickname 한 곳에 저장한다.
 // 앱이 로그인 직후 register 를 부르면서 같이 보내므로 여기서 받아 둔다.
 const { saveNickname, normalizeNickname } = require("../utils/nickname");
-// [11/5 포인트] 권한 꺼짐 누적 · 신호 공백 (utils/presence.js)
+// 권한 꺼짐 누적, 신호 공백 (utils/presence.js)
 const presence = require("../utils/presence");
 
 const router = express.Router();
 
-// deviceId 형식 — 영문/숫자/-/_ 8~64자.
+// deviceId 형식 - 영문/숫자/-/_ 8~64자.
 // UUID(36자)와 Firebase Installations ID(22자) 둘 다 통과하는 범위.
 // 길이 하한을 두는 이유: "a" 같은 값으로 문서를 마구 만들지 못하게.
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -44,7 +36,7 @@ function devicesRef(userId) {
   return db.collection("users").doc(userId).collection("devices");
 }
 
-// 앱에 내려보낼 형태로 정리 — fcmToken 은 빼고 hasToken(boolean)만 준다.
+// 앱에 내려보낼 형태로 정리 - fcmToken 은 빼고 hasToken(boolean)만 준다.
 function toPublic(doc) {
   const d = doc.data();
   return {
@@ -59,7 +51,7 @@ function toPublic(doc) {
 }
 
 // 로그인 상태 기기 수. 로그아웃한 기기는 빼고 센다.
-// 앱은 이 값이 2 이상일 때만 배치 주기를 1분으로 줄인다 (D2).
+// 앱은 이 값이 2 이상일 때만 배치 주기를 1분으로 줄인다.
 async function countActiveDevices(userId) {
   const snap = await devicesRef(userId).get();
   let n = 0;
@@ -69,19 +61,17 @@ async function countActiveDevices(userId) {
   return n;
 }
 
-// ═════════════════════════════════════════════════════════════
 // POST /devices/register
-// ═════════════════════════════════════════════════════════════
-// 앱이 부르는 시점: 로그인 성공 직후 · FCM onNewToken(토큰 갱신) · 앱 시작 시
+// 로그인 직후, FCM 토큰이 바뀔 때, 앱 시작할 때 부른다.
 // 같은 deviceId 면 새로 만들지 않고 갱신한다.
 router.post("/devices/register", verifyToken, async (req, res) => {
   try {
-    // body 의 userId 를 믿지 않는다 — 토큰에서 꺼낸 값만 쓴다.
+    // body 의 userId 를 믿지 않는다 - 토큰에서 꺼낸 값만 쓴다.
     const userId = req.userId;
     const { deviceId, deviceName, fcmToken, permissionsOk, nickname } =
       req.body;
 
-    // ── 입력 검증 ──
+    // 입력 검증
     if (!isValidDeviceId(deviceId)) {
       return res.status(400).json({
         error: "deviceId 형식이 잘못되었습니다 (영문/숫자/-/_ 8~64자)",
@@ -119,14 +109,14 @@ router.post("/devices/register", verifyToken, async (req, res) => {
     if (deviceName !== undefined) data.deviceName = deviceName;
     if (fcmToken !== undefined) data.fcmToken = fcmToken;
     if (permissionsOk !== undefined) {
-      // [7주차 → 11/5] 권한이 꺼진 시각 + 그날 꺼져 있던 시간 누적 — heartbeat 와 같은 규칙 (utils/presence.js)
+      // 권한이 꺼진 시각 + 그날 꺼져 있던 시간 누적 - heartbeat 와 같은 규칙 (utils/presence.js)
       Object.assign(data, presence.permissionUpdate(prev.exists ? prev.data() : {}, permissionsOk, now));
     }
 
-    // merge: true — 보낸 필드만 갱신하고 나머지는 그대로 둔다.
+    // merge: true - 보낸 필드만 갱신하고 나머지는 그대로 둔다.
     // 이게 없으면 fcmToken 만 보내는 onNewToken 호출 때 deviceName 이 날아간다.
     await ref.set(data, { merge: true });
-    // [11/5] 등록도 "살아 있다" 신호
+    // 등록도 "살아 있다" 신호
     presence
       .noteAlive(userId, now, { installedAt: prev.exists ? (prev.data().installedAt ?? null) : null, newDevice: !prev.exists })
       .catch((e) => logger.warn(`aliveAt 갱신 실패 — ${e.message}`));
@@ -135,7 +125,7 @@ router.post("/devices/register", verifyToken, async (req, res) => {
     // 안 보냈거나 형식이 이상하면 아무것도 쓰지 않는다 (기존 값 보존).
     const saved = await saveNickname(userId, nickname);
 
-    // [6주차] 응답에 계정의 현재 닉네임을 실어 보낸다 (정은 10/4 요청).
+    // 응답에 계정의 현재 닉네임을 실어 보낸다.
     // 다른 기기에서 바꾼 닉네임이 이 기기 설정 화면에도 보이게. 저장된 게 없으면 null.
     let currentNickname = saved;
     if (!currentNickname) {
@@ -148,7 +138,7 @@ router.post("/devices/register", verifyToken, async (req, res) => {
       `기기 등록 — userId: ${userId}, deviceId: ${deviceId}, ${prev.exists ? "갱신" : "신규"}, 활성 기기 ${deviceCount}대`,
     );
 
-    // [10/25] 닉네임이 없으면 키 자체를 안 보낸다 (null 을 보내면 앱이 "null" 글자로 읽음 — utils/nickname.js 참고)
+    // 닉네임이 없으면 키 자체를 안 보낸다 (null 을 보내면 앱이 "null" 글자로 읽음 - utils/nickname.js 참고)
     res.json({
       status: "ok",
       deviceId,
@@ -162,12 +152,10 @@ router.post("/devices/register", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /devices — 설정 > Devices 화면용
-// ═════════════════════════════════════════════════════════════
+// GET /devices - 설정 > Devices 화면용
 router.get("/devices", verifyToken, async (req, res) => {
   try {
-    // 등록 순서대로 — 목록이 매번 뒤바뀌면 사용자가 헷갈린다.
+    // 등록 순서대로 - 목록이 매번 뒤바뀌면 사용자가 헷갈린다.
     // registeredAt 단일 필드 정렬이라 Firestore 자동 인덱스로 충분(복합 인덱스 불필요).
     const snap = await devicesRef(req.userId)
       .orderBy("registeredAt", "asc")
@@ -180,9 +168,7 @@ router.get("/devices", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// DELETE /devices/:deviceId — 설정 화면에서 기기 삭제
-// ═════════════════════════════════════════════════════════════
+// DELETE /devices/:deviceId - 설정 화면에서 기기 삭제
 router.delete("/devices/:deviceId", verifyToken, async (req, res) => {
   try {
     const { deviceId } = req.params;
@@ -198,7 +184,7 @@ router.delete("/devices/:deviceId", verifyToken, async (req, res) => {
     }
 
     await ref.delete();
-    // ※ 그 기기가 올린 userLogs 는 지우지 않는다.
+    // 그 기기가 올린 userLogs 는 지우지 않는다.
     //    지우면 과거 통계가 줄어든다. 기기를 없앤 것이지 기록을 없앤 게 아님.
 
     const deviceCount = await countActiveDevices(req.userId);

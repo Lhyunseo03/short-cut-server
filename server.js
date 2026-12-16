@@ -1,4 +1,4 @@
-// server.js — 메인 서버 진입점
+// server.js - 메인 서버 진입점
 "use strict";
 
 const http = require("http");
@@ -7,7 +7,7 @@ const { Server } = require("socket.io");
 const logger = require("./utils/logger");
 const { registerHandlers } = require("./handlers/socketHandlers");
 
-// ── 설정 ───────────────────────────────────────────────────
+// 설정
 const PORT = process.env.PORT || 3000;
 
 // KST (한국 표준시) = UTC + 9시간
@@ -29,17 +29,17 @@ function toKSTHHMM(timestamp) {
   return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
 
-// ── Express ────────────────────────────────────────────────
+// Express
 const app = express();
 app.use(express.json());
 
-// 헬스체크 — Android 앱이나 CI에서 서버 살아있는지 확인용
+// 헬스체크 - Android 앱이나 CI에서 서버 살아있는지 확인용
 app.get("/health", (_req, res) => {
   logger.info("헬스체크 요청 받음");
   res.json({ status: "ok", uptime: process.uptime(), time: Date.now() });
 });
 
-// ── HTTP + Socket.IO 서버 생성 ─────────────────────────────
+// HTTP + Socket.IO 서버 생성
 const httpServer = http.createServer(app);
 
 const io = new Server(httpServer, {
@@ -53,10 +53,10 @@ const io = new Server(httpServer, {
   pingInterval: 10000,
 });
 
-// ── Socket.IO 이벤트 핸들러 등록 ──────────────────────────
+// Socket.IO 이벤트 핸들러 등록
 registerHandlers(io);
 
-// ── 서버 시작 ──────────────────────────────────────────────
+// 서버 시작
 // 서버가 localhost(127.0.0.1)에만 열려있어서 에뮬레이터가 못 붙는 거예요.
 // 0.0.0.0으로 바꾸면 에뮬레이터 포함 모든 네트워크 인터페이스에서 접근 가능해져요.
 httpServer.listen(PORT, "0.0.0.0", () => {
@@ -65,48 +65,38 @@ httpServer.listen(PORT, "0.0.0.0", () => {
   logger.info("헬스체크: GET /health");
 });
 
-// ── 조회 API ───────────────────────────────────────────────
+// 조회 API
 const { db, admin } = require("./utils/firebase");
 // Firebase Auth 토큰 검증 미들웨어 import
 const { verifyToken, verifySelf } = require("./middleware/auth");
-// [6주차] 한도 예약 — 읽을 때 승격 (utils/limits.js)
+// 한도 예약 - 읽을 때 승격 (utils/limits.js)
 const { limitsRef, readLimits, parsePending } = require("./utils/limits");
 
-// ── 2학기 다중 기기 동기화 (D1~D6) ─────────────────────────
-// 라우트를 파일로 분리했다. server.js 가 이미 800줄이라 여기에 더 붙이면
-// 학기 말 그룹 기능까지 들어갔을 때 감당이 안 된다.
-//   routes/devices.js : POST /devices/register · GET /devices · DELETE /devices/:deviceId
-//   routes/sync.js    : GET /sync
-//   utils/fcm.js      : FCM data message (FLUSH / COUNT_UPDATED) 발송
-// 앱과의 계약 문서: API_SPEC_multidevice.md
+// 2학기: 다중 기기 동기화, 그룹 라우트
+// server.js 가 너무 길어져서 2학기 기능은 routes/ 와 utils/ 로 나눴다.
+// API 문서: API_SPEC_multidevice.md, API_SPEC_groups.md
 const { sendDataToOtherDevices } = require("./utils/fcm");
 app.use(require("./routes/devices").router);
 app.use(require("./routes/sync").router);
 app.use(require("./routes/intervention").router);
 app.use(require("./routes/groups").router);
 app.use(require("./routes/invites").router);
-// [7주차] 그룹 한도 초과 알림 · 넛지 (G7 · G8)
+// 그룹 한도 초과 알림, 넛지
 app.use(require("./routes/groupAlerts").router);
-app.use(require("./routes/gifts").router); // [11/19] 선물 (POINTS_API.md §11)
-// [8~9주차] 한도 변경 제안 · 투표 · 월요일 적용 (G9). sweeper 가 1분마다 마감 · 적용을 확인한다
+app.use(require("./routes/gifts").router); // 선물 (POINTS_API.md §11)
+// 한도 변경 제안, 투표, 월요일 적용. sweeper 가 1분마다 마감, 적용을 확인한다
 const proposals = require("./routes/proposals");
 app.use(proposals.router);
 proposals.startSweeper();
 
-// ══════════════════════════════════════════════════════════════
-// Stats 캐시 헬퍼
-//
-// Firestore 경로: stats/{userId}/daily/{YYYY-MM-DD}
-//
-// 오늘 날짜는 캐시에 저장하지 않음 (데이터가 계속 바뀌므로)
-// 어제 이전 날짜는 첫 조회 시 userLogs + violations 전체 스캔 후 결과를 저장
-// → 이후 조회부터는 캐시 문서 1개만 읽으면 됨 (빠름)
-//
-// 주간/월간 통계도 이 캐시를 기반으로 계산 → userLogs 대량 스캔 불필요
-// ══════════════════════════════════════════════════════════════
+// 통계 캐시
+// 경로: stats/{userId}/daily/{YYYY-MM-DD}
+// 오늘은 값이 계속 바뀌어서 캐시하지 않는다.
+// 어제 이전은 처음 조회할 때 계산해서 저장하고, 다음부터는 그 문서만 읽는다.
+// 주간/월간도 이 캐시를 더해서 만든다.
 
 // 원시 데이터(userLogs + violations)에서 하루 통계를 계산해 반환
-// 캐시 저장은 하지 않음 — 저장 여부는 호출 측에서 결정
+// 캐시 저장은 하지 않음 - 저장 여부는 호출 측에서 결정
 async function computeDailyStats(userId, date, limits) {
   const startOfDay = new Date(date + "T00:00:00.000+09:00").getTime();
   const endOfDay = new Date(date + "T23:59:59.999+09:00").getTime();
@@ -124,7 +114,7 @@ async function computeDailyStats(userId, date, limits) {
   // 총 스크롤 횟수
   const totalScroll = logs.reduce((s, l) => s + l.scrollCount, 0);
 
-  // 플랫폼별 집계 — platform 필드 없는 구버전 로그는 youtube로 처리
+  // 플랫폼별 집계 - platform 필드 없는 구버전 로그는 youtube로 처리
   const platform = { youtube: 0, instagram: 0, tiktok: 0 };
   logs.forEach((l) => {
     const p = l.platform || "youtube";
@@ -155,7 +145,7 @@ async function computeDailyStats(userId, date, limits) {
   const stopCount = violations.filter((v) => v.action === "stop").length;
   const ignoreCount = violations.filter((v) => v.action === "ignore").length;
 
-  // hourly violation 목록 — timeKST는 "14:23" 형식으로 앱 UI에서 바로 표시 가능
+  // hourly violation 목록 - timeKST는 "14:23" 형식으로 앱 UI에서 바로 표시 가능
   // hourlyScrollCount / dailyScrollCount: 구버전(scrollCount만 있는) 데이터도 호환
   const hourlyViolations = violations
     .filter((v) => v.limitType === "hourly")
@@ -170,11 +160,11 @@ async function computeDailyStats(userId, date, limits) {
   // daily violation
   const dailyViolEntry = violations.find((v) => v.limitType === "daily");
 
-  // 목표 달성 여부 — 일일 한도 이내면 달성
+  // 목표 달성 여부 - 일일 한도 이내면 달성
   const goalAchieved =
     limits.dailyLimit > 0 ? totalScroll <= limits.dailyLimit : true;
 
-  // violations 배열 — 앱 UI용 간소화 포맷 (timestamp, limitType, action, hour)
+  // violations 배열 - 앱 UI용 간소화 포맷 (timestamp, limitType, action, hour)
   const violationsArr = violations.map((v) => ({
     timestamp: v.timestamp,
     limitType: v.limitType,
@@ -187,7 +177,7 @@ async function computeDailyStats(userId, date, limits) {
     date,
     totalScroll,
     platform,
-    byPlatform: platform, // platform 의 alias — 앱 도넛 그래프용
+    byPlatform: platform, // platform 의 alias - 앱 도넛 그래프용
     dailyLimit: limits.dailyLimit,
     hourlyLimit: limits.hourlyLimit,
     goalAchieved,
@@ -207,8 +197,8 @@ async function computeDailyStats(userId, date, limits) {
 }
 
 // 하루 통계 가져오기
-// isToday=true  → 항상 실시간 계산, 캐시에 저장하지 않음
-// isToday=false → 캐시 우선 조회, 없으면 계산 후 캐시 저장
+// isToday=true  -> 항상 실시간 계산, 캐시에 저장하지 않음
+// isToday=false -> 캐시 우선 조회, 없으면 계산 후 캐시 저장
 async function getDailyStats(userId, date, limits, isToday = false) {
   if (!isToday) {
     // 캐시 조회
@@ -221,11 +211,11 @@ async function getDailyStats(userId, date, limits, isToday = false) {
     if (cached.exists) return cached.data();
   }
 
-  // 캐시 miss 또는 오늘 → 실시간 계산
+  // 캐시 miss 또는 오늘 -> 실시간 계산
   const data = await computeDailyStats(userId, date, limits);
 
   if (!isToday) {
-    // 과거 날짜만 캐시에 저장 — 이후 조회부터 빠르게
+    // 과거 날짜만 캐시에 저장 - 이후 조회부터 빠르게
     await db
       .collection("stats")
       .doc(userId)
@@ -237,7 +227,7 @@ async function getDailyStats(userId, date, limits, isToday = false) {
   return data;
 }
 
-// [6주차] users/{uid}.lastScrollAt · devices/{deviceId}.lastScrollAt 를 더 최근 값일 때만 올린다.
+// users/{uid}.lastScrollAt, devices/{deviceId}.lastScrollAt 를 더 최근 값일 때만 올린다.
 // 배치가 늦게 도착해도(재전송 큐) 시각이 뒤로 가지 않게 비교 후 쓴다.
 async function bumpLastScroll(userId, deviceId, ts) {
   const t = Number(ts);
@@ -257,20 +247,20 @@ async function bumpLastScroll(userId, deviceId, ts) {
   }
 }
 
-// ── 스크롤 배치 저장 — POST /userlogs ─────────────────────
+// 스크롤 배치 저장 - POST /userlogs
 // Android에서 10개 누적 or 5분마다 배치 전송
 app.post("/userlogs", verifyToken, async (req, res) => {
   try {
     const { userId, logId, timestamp, scrollCount, platform, deviceId } =
       req.body;
-    // 필수 필드 검증 — logId 추가됨 (중복 방지용 UUID)
+    // 필수 필드 검증 - logId 추가됨 (중복 방지용 UUID)
     if (!userId || !logId || !timestamp || scrollCount === undefined) {
       return res.status(400).json({ error: "필수 필드 누락" });
     }
 
-    // [6주차 보안] body 의 userId 가 토큰 주인과 다르면 거절한다.
+    // body 의 userId 가 토큰 주인과 다르면 거절한다.
     // 예전엔 body 의 userId 를 그대로 저장해서, 로그인한 사람이 남의 uid 로
-    // 스크롤 기록을 써 넣을 수 있었다 (10/5 발견). 앱은 항상 자기 uid 를 보낸다.
+    // 스크롤 기록을 써 넣을 수 있었다. 앱은 항상 자기 uid 를 보낸다.
     if (userId !== req.userId) {
       return res
         .status(403)
@@ -281,7 +271,7 @@ app.post("/userlogs", verifyToken, async (req, res) => {
       return res.status(400).json({ error: "scrollCount는 양수여야 합니다" });
     }
 
-    // platform 검증 — youtube / instagram / tiktok만 허용
+    // platform 검증 - youtube / instagram / tiktok만 허용
     const validPlatforms = ["youtube", "instagram", "tiktok"];
     if (platform && !validPlatforms.includes(platform)) {
       return res.status(400).json({
@@ -289,16 +279,16 @@ app.post("/userlogs", verifyToken, async (req, res) => {
       });
     }
 
-    // [2학기] deviceId — 어느 기기의 배치인지 기록한다.
+    // deviceId - 어느 기기의 배치인지 기록한다.
     // GET /sync 가 "요청 기기가 아닌 기기들의 최근 1시간" 을 계산할 때 이 값으로 거른다.
-    // 1학기 앱은 이 필드를 안 보내므로 "legacy" 로 채운다 — 필수로 만들면
+    // 1학기 앱은 이 필드를 안 보내므로 "legacy" 로 채운다 - 필수로 만들면
     // 이미 깔려 있는 앱들이 전부 400 을 받고 스크롤이 유실된다.
     const devId =
       typeof deviceId === "string" && deviceId.length > 0 ? deviceId : "legacy";
 
     // logId를 Firestore 문서 ID로 사용
-    // 앱이 같은 배치를 재전송해도 동일한 문서를 덮어쓰기 → 중복 집계 방지
-    // 기존 add() 방식은 호출할 때마다 새 문서 생성 → 중복 저장됨
+    // 앱이 같은 배치를 재전송해도 동일한 문서를 덮어쓰기 -> 중복 집계 방지
+    // 기존 add 방식은 호출할 때마다 새 문서 생성 -> 중복 저장됨
     await db
       .collection("userLogs")
       .doc(logId)
@@ -311,14 +301,14 @@ app.post("/userlogs", verifyToken, async (req, res) => {
         deviceId: devId,
       });
 
-    // ───── [추가] 통계 캐시 무효화 ─────
+    // [추가] 통계 캐시 무효화
     // 이 로그가 속한 날짜(KST)의 stats 캐시를 지운다.
     // 과거 날짜 캐시는 한번 저장되면 재계산 안 되므로(getDailyStats),
-    // 늦게 도착한 로그가 반영되도록 해당 날짜 캐시를 삭제 → 다음 조회 때 재계산.
+    // 늦게 도착한 로그가 반영되도록 해당 날짜 캐시를 삭제 -> 다음 조회 때 재계산.
     const logDateKST = toKSTDateString(timestamp);
     const todayKST = toKSTDateString(Date.now());
     if (logDateKST !== todayKST) {
-      // 오늘은 어차피 캐시 안 함(실시간) → 과거 날짜만
+      // 오늘은 어차피 캐시 안 함(실시간) -> 과거 날짜만
       await db
         .collection("stats")
         .doc(userId)
@@ -327,24 +317,19 @@ app.post("/userlogs", verifyToken, async (req, res) => {
         .delete();
       logger.info(`stats 캐시 무효화 — userId: ${userId}, date: ${logDateKST}`);
     }
-    // ──────────────────────────────────
 
     logger.success(
       `userLog 저장 완료 — userId: ${userId}, logId: ${logId}, scrollCount: ${scrollCount}, platform: ${platform || "youtube"}, device: ${devId}`,
     );
     res.json({ status: "ok" });
 
-    // [2학기] 합계가 바뀌었으니, 지금 타겟 앱을 보고 있는(최근 2분 내 /sync 호출) 다른 기기에
-    // COUNT_UPDATED 를 보내 "다시 물어보라" 고 알린다. 이게 D3 2단계 동기화의 2단계.
-    //
-    // 대상을 req.userId(토큰)로 잡는 이유 — 이 핸들러는 1학기 설계상 body 의 userId 로
-    // Firestore 에 저장한다. 저장은 호환 때문에 그대로 두되, 발송까지 body 를 믿으면
-    // 남의 uid 를 적어 보내 그 사람 기기를 깨울 수 있으므로 발송만 토큰 기준으로 한다.
-    //
-    // 응답은 이미 보냈으므로 발송이 실패해도 앱에는 영향이 없다.
+    // 합계가 바뀌었으니 다른 기기에 COUNT_UPDATED 를 보낸다 (최근 2분 안에 /sync 한 기기만).
+    // 받는 사람은 body 의 userId 가 아니라 토큰의 userId 로 정한다.
+    // body 를 믿으면 남의 uid 를 넣어서 그 사람 기기를 깨울 수 있다.
+    // 응답은 이미 보냈으므로 발송이 실패해도 앱에는 영향 없다.
     sendDataToOtherDevices(req.userId, devId, "COUNT_UPDATED");
 
-    // [6주차] 마지막 스크롤 시각 — 그룹 화면의 "마지막 스크롤" (G11).
+    // 마지막 스크롤 시각 - 그룹 화면의 "마지막 스크롤".
     // 응답 뒤에 하므로 실패해도 앱에는 영향 없다.
     bumpLastScroll(req.userId, devId, timestamp).catch((e) =>
       logger.warn(`lastScrollAt 갱신 실패 — ${e.message}`),
@@ -355,7 +340,7 @@ app.post("/userlogs", verifyToken, async (req, res) => {
   }
 });
 
-// user별 조회 — GET /logs/:userId
+// user별 조회 - GET /logs/:userId
 // 특정 유저의 최근 50개 로그 반환
 app.get("/logs/:userId", verifyToken, verifySelf, async (req, res) => {
   try {
@@ -375,7 +360,7 @@ app.get("/logs/:userId", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// 시간 범위 조회 — GET /logs/:userId/range
+// 시간 범위 조회 - GET /logs/:userId/range
 // 시작시간, 끝시간 사이 로그만 반환
 app.get("/logs/:userId/range", verifyToken, verifySelf, async (req, res) => {
   try {
@@ -396,11 +381,11 @@ app.get("/logs/:userId/range", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// violation_event 수신 — POST /violations
-// hourlyScrollCount: 위반 시점 최근 1시간 누적 스크롤 수
-// dailyScrollCount:  위반 시점 오늘 누적 스크롤 수
-// platform:          위반 발생 플랫폼 (youtube / instagram / tiktok / unknown)
-// 구버전 앱 호환: hourlyScrollCount/dailyScrollCount 없으면 scrollCount 로 폴백
+// POST /violations - 팝업에서 그만보기/계속보기를 눌렀을 때 저장
+// hourlyScrollCount: 그때 최근 1시간 스크롤 수
+// dailyScrollCount: 그때 오늘 스크롤 수
+// platform: youtube / instagram / tiktok / unknown
+// 옛 버전 앱은 scrollCount 만 보내므로 없으면 그 값을 쓴다.
 app.post("/violations", verifyToken, async (req, res) => {
   try {
     const {
@@ -415,12 +400,12 @@ app.post("/violations", verifyToken, async (req, res) => {
       scrollCount,
     } = req.body;
 
-    // 필수 필드 검증 — violationId 추가 (재전송 중복 방지용 고유 ID)
+    // 필수 필드 검증 - violationId 추가 (재전송 중복 방지용 고유 ID)
     if (!userId || !violationId || !timestamp || !limitType || !action) {
       return res.status(400).json({ error: "필수 필드 누락" });
     }
 
-    // [6주차 보안] /userlogs 와 같은 이유 — 남의 uid 로 팝업 응답을 저장하지 못하게
+    // /userlogs 와 같은 이유 - 남의 uid 로 팝업 응답을 저장하지 못하게
     if (userId !== req.userId) {
       return res
         .status(403)
@@ -443,8 +428,8 @@ app.post("/violations", verifyToken, async (req, res) => {
     const hourly = hourlyScrollCount ?? scrollCount ?? 0;
     const daily = dailyScrollCount ?? scrollCount ?? 0;
 
-    // Firestore 저장 — violationId를 문서 ID로 사용해 재전송 시 중복 방지(멱등성)
-    // 앱이 재시도 큐로 같은 violation을 다시 보내도 같은 문서를 덮어쓰기 → 중복 집계 방지
+    // Firestore 저장 - violationId를 문서 ID로 사용해 재전송 시 중복 방지(멱등성)
+    // 앱이 재시도 큐로 같은 violation을 다시 보내도 같은 문서를 덮어쓰기 -> 중복 집계 방지
     await db
       .collection("violations")
       .doc(violationId)
@@ -469,7 +454,7 @@ app.post("/violations", verifyToken, async (req, res) => {
   }
 });
 
-// 일간 통계 — GET /stats/:userId/daily?date=2026-05-03
+// 일간 통계 - GET /stats/:userId/daily?date=2026-05-03
 // 오늘: 실시간 계산 / 과거: stats 캐시 우선 (없으면 계산 후 캐시 저장)
 // 응답에 hourlyLimit, platform별 집계, hourly violation 시각(HH:mm) 포함
 app.get("/stats/:userId/daily", verifyToken, verifySelf, async (req, res) => {
@@ -522,8 +507,8 @@ app.get("/stats/:userId/daily", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// 일간 통계 finalize — POST /stats/:userId/daily/finalize
-// 자정 롤오버 시 앱(AccessibilityService)이 호출 — 어제 날짜와 그날 실제 적용됐던 limit 을 함께 전송.
+// 일간 통계 finalize - POST /stats/:userId/daily/finalize
+// 자정 롤오버 시 앱(AccessibilityService)이 호출 - 어제 날짜와 그날 실제 적용됐던 limit 을 함께 전송.
 // computeDailyStats 는 현재 limits/{userId} 를 읽어 오므로, 과거 날짜 캐시가 오늘의 limit 으로
 // 덮어씌워지는 버그를 막기 위해 앱이 직접 snapshots 한 limit 을 body 로 보냄.
 app.post(
@@ -578,8 +563,8 @@ app.post(
   },
 );
 
-// 주간 통계 — GET /stats/:userId/weekly?date=2026-05-03
-// stats 캐시 기반으로 전환 — userLogs 대량 스캔 없이 일별 캐시 합산
+// 주간 통계 - GET /stats/:userId/weekly?date=2026-05-03
+// stats 캐시 기반으로 전환 - userLogs 대량 스캔 없이 일별 캐시 합산
 // platform별 집계, dailyTotals(앱 히트맵용) 포함
 app.get("/stats/:userId/weekly", verifyToken, verifySelf, async (req, res) => {
   try {
@@ -614,7 +599,7 @@ app.get("/stats/:userId/weekly", verifyToken, verifySelf, async (req, res) => {
       ? limitsDoc.data()
       : { hourlyLimit: 50, dailyLimit: 100 };
 
-    // 각 날짜 통계 병렬 조회 — 캐시 있으면 빠름, 없으면 계산 후 저장
+    // 각 날짜 통계 병렬 조회 - 캐시 있으면 빠름, 없으면 계산 후 저장
     const dayStats = await Promise.all(
       days.map((d) => getDailyStats(userId, d, limits, d === todayKST)),
     );
@@ -634,7 +619,7 @@ app.get("/stats/:userId/weekly", verifyToken, verifySelf, async (req, res) => {
       null,
     );
 
-    // 날짜별 totals — 앱 히트맵 그리드에서 사용
+    // 날짜별 totals - 앱 히트맵 그리드에서 사용
     const dailyTotals = {};
     dayStats.forEach((d) => {
       dailyTotals[d.date] = d.totalScroll;
@@ -663,13 +648,10 @@ app.get("/stats/:userId/weekly", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// limit 설정 저장 — POST /limits/:userId
+// POST /limits/:userId - 한도 저장
 // body: { hourlyLimit, dailyLimit, pendingHourlyLimit?, pendingDailyLimit?, pendingEffectiveAt?, deviceId? }
-//
-// [6주차 한도 예약 동기화] 예약 필드 3개 추가 (10/4 정은과 합의)
-//   필드 없음 = 그대로 / null = 예약 해제 / 숫자 = 저장
-//   예전엔 set() 으로 문서를 통째로 덮어써서, 현재 한도만 보내는 요청이 오면
-//   다른 기기가 걸어 둔 예약이 지워졌다 → merge 로 보낸 필드만 바꾼다.
+// 예약 필드: 없으면 그대로, null 이면 예약 해제, 숫자면 저장
+// set 으로 통째로 덮어쓰면 다른 기기가 걸어 둔 예약이 지워져서 merge 로 보낸 필드만 바꾼다.
 app.post("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
   try {
     const { userId } = req.params; // 주소에서 변수 꺼내서 userId에 저장
@@ -685,7 +667,7 @@ app.post("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
         .json({ error: "hourlyLimit, dailyLimit은 숫자여야 합니다" });
     }
 
-    // [11/1] 그룹 한도와 같은 규칙 — 시간당 한도가 일간 한도보다 크면 시간당 한도가 영원히 안 걸린다
+    // 그룹 한도와 같은 규칙 - 시간당 한도가 일간 한도보다 크면 시간당 한도가 영원히 안 걸린다
     if (hourlyLimit > dailyLimit) {
       return res
         .status(400)
@@ -695,7 +677,7 @@ app.post("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
     const pending = parsePending(req.body);
     if (pending.error) return res.status(400).json({ error: pending.error });
 
-    // [11/1] 예약도 같은 규칙. 한쪽만 예약하면 다른 쪽은 지금 값으로 이어지므로(승격 규칙 ??) 그걸로 비교한다
+    // 예약도 같은 규칙. 한쪽만 예약하면 다른 쪽은 지금 값으로 이어지므로(승격 규칙 ??) 그걸로 비교한다
     const pH = pending.fields.pendingHourlyLimit;
     const pD = pending.fields.pendingDailyLimit;
     if (typeof pH === "number" || typeof pD === "number") {
@@ -709,7 +691,7 @@ app.post("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
     }
 
     const now = Date.now();
-    // firebase 에 저장 — 보낸 필드만 (merge)
+    // firebase 에 저장 - 보낸 필드만 (merge)
     await limitsRef(userId).set(
       {
         userId,
@@ -730,7 +712,7 @@ app.post("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
     );
     res.json({ status: "ok", limits: saved });
 
-    // 다른 기기가 다음 /sync 에서 새 한도 · 예약을 받도록 깨운다 (지금 쇼츠 보는 기기만 받음)
+    // 다른 기기가 다음 /sync 에서 새 한도, 예약을 받도록 깨운다 (지금 쇼츠 보는 기기만 받음)
     sendDataToOtherDevices(
       userId,
       typeof deviceId === "string" ? deviceId : null,
@@ -742,8 +724,8 @@ app.post("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// 월간 통계 — GET /stats/:userId/monthly?date=2026-05
-// stats 캐시 기반으로 전환 — platform별 집계, stop/ignore 합산, 목표달성일 수 포함
+// 월간 통계 - GET /stats/:userId/monthly?date=2026-05
+// stats 캐시 기반으로 전환 - platform별 집계, stop/ignore 합산, 목표달성일 수 포함
 app.get("/stats/:userId/monthly", verifyToken, verifySelf, async (req, res) => {
   try {
     const { userId } = req.params;
@@ -788,7 +770,7 @@ app.get("/stats/:userId/monthly", verifyToken, verifySelf, async (req, res) => {
       ? limitsDoc.data()
       : { hourlyLimit: 50, dailyLimit: 100 };
 
-    // 각 날짜 통계 병렬 조회 — 캐시 있으면 빠름, 없으면 계산 후 저장
+    // 각 날짜 통계 병렬 조회 - 캐시 있으면 빠름, 없으면 계산 후 저장
     const dayStats = await Promise.all(
       days.map((d) => getDailyStats(userId, d, limits, d === todayKST)),
     );
@@ -815,7 +797,7 @@ app.get("/stats/:userId/monthly", verifyToken, verifySelf, async (req, res) => {
       null,
     );
 
-    // 날짜별 totals — 앱 히트맵 달력에서 사용
+    // 날짜별 totals - 앱 히트맵 달력에서 사용
     const dailyTotals = {};
     dayStats.forEach((d) => {
       dailyTotals[d.date] = d.totalScroll;
@@ -847,8 +829,8 @@ app.get("/stats/:userId/monthly", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// limit 조회 — GET /limits/:userId
-// [6주차] 예약 필드 3개도 같이 준다. 예약 시각이 지났으면 서버가 승격해서 저장하고 준다.
+// limit 조회 - GET /limits/:userId
+// 예약 필드 3개도 같이 준다. 예약 시각이 지났으면 서버가 승격해서 저장하고 준다.
 app.get("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
   try {
     const { userId } = req.params;
@@ -866,7 +848,7 @@ app.get("/limits/:userId", verifyToken, verifySelf, async (req, res) => {
   }
 });
 
-// 회원 탈퇴 — DELETE /users/:userId
+// 회원 탈퇴 - DELETE /users/:userId
 // 유저의 Firestore 데이터 전체 삭제 + Firebase Auth 계정 삭제
 // 본인 계정만 탈퇴 가능 (토큰의 uid와 요청 userId 일치 여부 확인)
 app.delete("/users/:userId", verifyToken, async (req, res) => {
@@ -879,12 +861,10 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
       return res.status(403).json({ error: "본인 계정만 탈퇴할 수 있습니다" });
     }
 
-    // [11/12] 그룹 · 기기 · 사용자 문서 정리 (3차 보고서 계획, 11주차)
-    //   앱도 탈퇴 전에 그룹을 나가지만, 옛 앱이거나 중간에 실패하면 그룹에 유령 멤버가 남는다
-    //   (투표 분모에 계속 끼고, 마지막 멤버면 그룹이 안 사라짐). 서버가 한 번 더 확실히 정리한다.
-    //   순서: ① 그룹 전부 탈퇴 → ② 다른 기기에 ACCOUNT_DELETED (Auth 삭제 전, 토큰이 아직 있을 때)
-    //         → ③ 기기 · 사용자 문서 삭제 → 아래 기존 삭제(기록 · 한도 · 통계 · Auth)
-    //   중간에 실패해도 다시 부르면 이어서 된다 (이미 나간 그룹은 목록에 없음).
+    // 계정 삭제 전에 그룹, 기기, 사용자 문서를 정리한다.
+    // 앱도 탈퇴 전에 그룹을 나가지만 중간에 실패하면 그룹에 멤버가 남아서 서버에서 한 번 더 한다.
+    // 순서: 1) 그룹 전부 탈퇴 2) 다른 기기에 ACCOUNT_DELETED 3) 기기, 사용자 문서 삭제 4) 기록, 한도, 통계, Auth 삭제
+    // 중간에 실패해도 다시 부르면 이어서 된다.
     const { leaveGroup } = require("./routes/invites");
     const uRef = db.collection("users").doc(userId);
     const uSnap = await uRef.get();
@@ -896,12 +876,12 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
         if (r.status === 200) leftGroups++;
       } catch (e) {
         logger.warn(`계정 삭제 중 그룹 탈퇴 실패 — gid: ${gid}, ${e.message}`);
-        throw e; // 그룹이 남은 채로 계정만 지우지 않는다 → 500, 앱이 다시 시도
+        throw e; // 그룹이 남은 채로 계정만 지우지 않는다 -> 500, 앱이 다시 시도
       }
     }
     logger.info(`계정 삭제 — 그룹 ${leftGroups}개 탈퇴 (목록 ${groupIds.length}개) — userId: ${userId}`);
 
-    // ② 이 계정으로 로그인돼 있는 **다른** 기기에 알림 → 앱이 바로 로컬 로그아웃 (AccountWatch)
+    // 2) 이 계정으로 로그인돼 있는 다른 기기에 알림 -> 앱이 바로 로컬 로그아웃 (AccountWatch)
     //    지우는 기기는 앱이 먼저 /logout 을 불러 loggedOutAt 이 있어서 빠진다. deviceId 를 주면 그것도 뺀다.
     const devSnap = await uRef.collection("devices").get();
     const exceptDevice = req.query.deviceId || (req.body && req.body.deviceId) || null;
@@ -922,12 +902,12 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
       }
     }
 
-    // ③ 기기 목록 · 사용자 문서 (nickname · blockUntil · groupIds · 포인트 수상 제외 기록 등)
+    // 3) 기기 목록, 사용자 문서 (nickname, blockUntil, groupIds, 포인트 수상 제외 기록 등)
     await Promise.all(devSnap.docs.map((d) => d.ref.delete()));
     await uRef.delete();
     logger.info(`기기 ${devSnap.size}대 · 사용자 문서 삭제 완료 — userId: ${userId}`);
 
-    // Firestore — userLogs 컬렉션에서 해당 유저 문서 전체 삭제
+    // Firestore - userLogs 컬렉션에서 해당 유저 문서 전체 삭제
     // 스크롤 통계 데이터 삭제
     const userLogsSnapshot = await db
       .collection("userLogs")
@@ -937,7 +917,7 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
     await Promise.all(deleteUserLogs); // 병렬 삭제로 속도 최적화
     logger.info(`userLogs 삭제 완료 — userId: ${userId}`);
 
-    // Firestore — violations 컬렉션에서 해당 유저 문서 전체 삭제
+    // Firestore - violations 컬렉션에서 해당 유저 문서 전체 삭제
     // 한도 초과 위반 기록 삭제
     const violationsSnapshot = await db
       .collection("violations")
@@ -949,12 +929,12 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
     await Promise.all(deleteViolations); // 병렬 삭제로 속도 최적화
     logger.info(`violations 삭제 완료 — userId: ${userId}`);
 
-    // Firestore — limits 문서 삭제
+    // Firestore - limits 문서 삭제
     // hourly/daily limit 설정 삭제
     await db.collection("limits").doc(userId).delete();
     logger.info(`limits 삭제 완료 — userId: ${userId}`);
 
-    // Firestore — stats 서브컬렉션 삭제
+    // Firestore - stats 서브컬렉션 삭제
     // Firestore는 부모 문서 삭제 시 서브컬렉션이 자동 삭제되지 않으므로 별도 삭제 필요
     const statsSnapshot = await db
       .collection("stats")
@@ -965,7 +945,7 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
     await db.collection("stats").doc(userId).delete();
     logger.info(`stats 삭제 완료 — userId: ${userId}`);
 
-    // Firebase Auth — 계정 삭제
+    // Firebase Auth - 계정 삭제
     // 삭제 후 해당 계정으로 로그인 불가능
     await admin.auth().deleteUser(userId);
     logger.info(`Firebase Auth 계정 삭제 완료 — userId: ${userId}`);
@@ -978,9 +958,9 @@ app.delete("/users/:userId", verifyToken, async (req, res) => {
   }
 });
 
-// AI 통계 분석 — POST /analyze
+// AI 통계 분석 - POST /analyze
 // 앱이 보낸 통계 프롬프트를 Gemini에 전달하고 분석 결과만 반환
-// API 키는 서버 환경변수에만 보관 — 앱에 절대 노출 안 됨
+// API 키는 서버 환경변수에만 보관 - 앱에 절대 노출 안 됨
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 
 app.post("/analyze", verifyToken, async (req, res) => {
@@ -992,11 +972,11 @@ app.post("/analyze", verifyToken, async (req, res) => {
       return res.status(400).json({ error: "필수 필드 누락" });
     }
 
-    // Gemini 클라이언트 초기화 — 환경변수에서 API 키 로드
+    // Gemini 클라이언트 초기화 - 환경변수에서 API 키 로드
     const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
     const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
 
-    // 프롬프트가 최근 14일 통계라 길 수 있음 → 60초 타임아웃
+    // 프롬프트가 최근 14일 통계라 길 수 있음 -> 60초 타임아웃
     const result = await Promise.race([
       model.generateContent(prompt),
       new Promise((_, reject) =>
@@ -1015,7 +995,7 @@ app.post("/analyze", verifyToken, async (req, res) => {
   }
 });
 
-// ── 예외 처리 ──────────────────────────────────────────────
+// 예외 처리
 process.on("uncaughtException", (err) => {
   logger.error("uncaughtException:", err.message);
 });

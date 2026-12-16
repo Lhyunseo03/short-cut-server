@@ -1,9 +1,6 @@
-// ─────────────────────────────────────────────────────────────
-// utils/giftRules.js — 선물 값 검사 · 새 선물 문서 모양 (12/4, POINTS_API.md §11-1 · §11-7)
-//
-// 선물 등록(routes/gifts.js)과 가입 · 그룹 만들기(routes/invites.js · groups.js)가 같은 기준을 쓰게 한곳에 둔다.
-// (gifts.js 는 groups.js 를 불러 쓰므로, groups.js 가 gifts.js 를 부르면 서로 물린다 → 공통 부분만 여기로)
-// ─────────────────────────────────────────────────────────────
+// 선물 값 검사, 새 선물 문서 모양
+// 선물 등록(gifts.js)과 가입, 그룹 만들기(invites.js, groups.js)가 같이 쓴다.
+// gifts.js 와 groups.js 가 서로 require 하면 순환이 생겨서 공통 부분만 여기로 뺐다.
 
 const NAME_MAX = 30;
 const PRICE_MAX = 9999999;

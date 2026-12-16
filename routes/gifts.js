@@ -1,28 +1,20 @@
-// ─────────────────────────────────────────────────────────────
-// routes/gifts.js — 선물: 적립 포인트로 바꾸기 (11/19, POINTS_API.md §11)
-//
-// 같은 그룹은 서로 아는 사이라는 전제. 선물은 글(이름 · 가격)만 저장하고 실제 전달은 사람끼리 한다.
-// 서버는 진짜인지 확인하지 않는다.
-//
-// Firestore 경로
-//   groups/{gid}/gifts/{giftId}
-//     ownerId · ownerNickname   건 사람 (닉네임은 저장 시점 값 — 읽을 때 지금 닉네임으로 바꿔 준다)
-//     name (1~30자) · price (1~9,999,999, 적립 포인트)
-//     status       "open"(걸려 있음) → "sold"(팔림, 전달 전) → "received"(받았어요)
-//     buyerId · buyerNickname · createdAt · soldAt · receivedAt
-//     ownerLeft · buyerLeft   옛 표시 (12/5 부터 안 씀 — 한쪽이 나가면 그 선물을 지운다. utils/giftLeave.js)
-//   groups/{gid}/members/{uid}
-//     giftRegistered  선물을 한 번이라도 걸었나 (true 가 되면 계속 true)
-//     giftWeek        처음 건 주 — 대기 중이던 사람은 그 다음 주 월요일부터 참가 (utils/points.js isWaiting)
-//     openGiftId      지금 걸려 있는 내 선물. 한 사람 1개라서 멤버 문서에 적어 두고 트랜잭션에서 같이 읽는다
-//     savedPoints     적립 포인트. 사면 줄어든다. 판 사람에게는 가지 않는다 (소멸)
-//
-// 엔드포인트 (전부 그 그룹 멤버만 — 아니면 403)
+// 선물 API (적립 포인트로 다른 사람의 선물을 산다)
+// 선물은 이름과 가격만 저장한다. 실제 물건은 사람끼리 직접 주고받고 서버는 확인하지 않는다.
+// groups/{gid}/gifts/{giftId}
+//   ownerId, ownerNickname  건 사람
+//   name (1~30자), price (1~9,999,999)
+//   status  "open" 걸려 있음 -> "sold" 팔림 -> "received" 받았어요
+//   buyerId, buyerNickname, createdAt, soldAt, receivedAt
+// groups/{gid}/members/{uid}
+//   giftRegistered  선물을 건 적이 있는지
+//   giftWeek        처음 건 주
+//   openGiftId      지금 걸려 있는 내 선물 (한 사람 1개)
+//   savedPoints     적립 포인트. 사면 줄고 판 사람에게는 안 간다
+// API (그 그룹 멤버만, 아니면 403)
 //   GET  /groups/:gid/gifts                    목록
-//   POST /groups/:gid/gifts                    등록 · 수정 (한 경로)
+//   POST /groups/:gid/gifts                    등록, 수정
 //   POST /groups/:gid/gifts/:giftId/buy        사기
 //   POST /groups/:gid/gifts/:giftId/received   받았어요
-// ─────────────────────────────────────────────────────────────
 
 const express = require("express");
 const { db } = require("../utils/firebase");
@@ -47,7 +39,7 @@ function badGiftId(id) {
   return typeof id !== "string" || id.length === 0 || id.length > 128 || id.includes("/");
 }
 
-// 응답 모양 (POINTS_API.md §11-2). names: Map(uid → 지금 닉네임)
+// 응답 모양 (POINTS_API.md §11-2). names: Map(uid -> 지금 닉네임)
 function toGift(id, g, names) {
   return {
     giftId: id,
@@ -65,7 +57,7 @@ function toGift(id, g, names) {
   };
 }
 
-// 지금 닉네임 — 저장된 닉네임을 예비값으로 넘긴다 (탈퇴 · 계정 삭제로 못 찾을 때)
+// 지금 닉네임 - 저장된 닉네임을 예비값으로 넘긴다 (탈퇴, 계정 삭제로 못 찾을 때)
 async function namesFor(gifts) {
   const fallbacks = {};
   for (const g of gifts) {
@@ -81,9 +73,7 @@ async function namesFor(gifts) {
   return resolveDisplayNames(ids, fallbacks).catch(() => new Map());
 }
 
-// ═════════════════════════════════════════════════════════════
-// GET /groups/:gid/gifts — 열린 선물 + 팔렸는데 아직 안 받은 선물 + 받은 지 7일 안 된 선물
-// ═════════════════════════════════════════════════════════════
+// GET /groups/:gid/gifts - 열린 선물 + 팔렸는데 아직 안 받은 선물 + 받은 지 7일 안 된 선물
 router.get("/groups/:gid/gifts", verifyToken, async (req, res) => {
   try {
     const { gid } = req.params;
@@ -94,10 +84,10 @@ router.get("/groups/:gid/gifts", verifyToken, async (req, res) => {
 
     const rows = snap.docs
       .map((d) => ({ id: d.id, g: d.data() }))
-      // [12/5] 산 사람이 받기 전에 탈퇴한 선물(buyerLeft)은 "주고받는 중" 에서 뺀다
+      // 산 사람이 받기 전에 탈퇴한 선물(buyerLeft)은 "주고받는 중" 에서 뺀다
       .filter(({ g }) => g.status === "open" || (g.status === "sold" && !g.buyerLeft) || (g.status === "received" && now - (g.receivedAt || 0) < KEEP_RECEIVED_MS));
     const names = await namesFor(rows.map((r) => r.g));
-    // 걸려 있는 것 → 주고받는 중 → 전달 완료, 같은 상태면 최근 것부터
+    // 걸려 있는 것 -> 주고받는 중 -> 전달 완료, 같은 상태면 최근 것부터
     const order = { open: 0, sold: 1, received: 2 };
     const stamp = (g) => g.receivedAt || g.soldAt || g.createdAt || 0;
     rows.sort((a, b) => order[a.g.status] - order[b.g.status] || stamp(b.g) - stamp(a.g));
@@ -108,18 +98,16 @@ router.get("/groups/:gid/gifts", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups/:gid/gifts   { name, price } — 등록 · 수정
-// ═════════════════════════════════════════════════════════════
-// 내 열린 선물이 없으면 새로 만들고, 있으면 그 선물의 이름 · 가격을 바꾼다.
-// 대기 중인 멤버도 부를 수 있다 (대기 중에 거는 게 기본 흐름).
+// POST /groups/:gid/gifts   { name, price }
+// 내 열린 선물이 없으면 새로 만들고, 있으면 이름과 가격을 바꾼다.
+// 대기 중인 멤버도 부를 수 있다.
 router.post("/groups/:gid/gifts", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
     const { gid } = req.params;
     if (badGid(gid)) return res.status(400).json({ error: "groupId 가 잘못되었습니다" });
 
-    // 값 검사는 가입 · 그룹 만들기와 같은 기준 (utils/giftRules.js). 여기선 gift 로 감싸지 않고 본문에 바로 온다
+    // 값 검사는 가입, 그룹 만들기와 같은 기준 (utils/giftRules.js). 여기선 gift 로 감싸지 않고 본문에 바로 온다
     const parsed = parseGift(req.body || {});
     if (parsed.error) return res.status(400).json({ error: parsed.error });
     const { name, price } = parsed;
@@ -137,7 +125,7 @@ router.post("/groups/:gid/gifts", verifyToken, async (req, res) => {
       if (m.openGiftId) gSnap = await tx.get(giftsRef(gid).doc(m.openGiftId));
 
       if (gSnap && gSnap.exists && gSnap.data().status === "open" && gSnap.data().ownerId === userId) {
-        // 수정 — 이름 · 가격만
+        // 수정 - 이름, 가격만
         const g = { ...gSnap.data(), name, price, ownerNickname: nickname, updatedAt: now };
         tx.update(gSnap.ref, { name, price, ownerNickname: nickname, updatedAt: now });
         return { giftId: gSnap.id, gift: g, created: false, first: false };
@@ -147,7 +135,7 @@ router.post("/groups/:gid/gifts", verifyToken, async (req, res) => {
       const g = newGiftDoc({ ownerId: userId, ownerNickname: nickname, name, price, now });
       tx.set(ref, g);
       const first = !m.giftRegistered;
-      // 처음 걸 때만 giftRegistered · giftWeek — 이번 주에 걸었으니 대기 중이던 사람은 다음 월요일부터 참가
+      // 처음 걸 때만 giftRegistered, giftWeek - 이번 주에 걸었으니 대기 중이던 사람은 다음 월요일부터 참가
       const upd = first ? firstGiftFields(ref.id, points.weekKey(now), now) : { openGiftId: ref.id };
       tx.update(mRef, upd);
       return { giftId: ref.id, gift: g, created: true, first };
@@ -164,11 +152,9 @@ router.post("/groups/:gid/gifts", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups/:gid/gifts/:giftId/buy — 사기
-// ═════════════════════════════════════════════════════════════
-// 한 트랜잭션: 선물이 열려 있나 → 내 적립이 충분한가 → 적립 차감 → sold.
-// 두 사람이 동시에 눌러도 한 명만 산다 (나머지는 409).
+// POST /groups/:gid/gifts/:giftId/buy
+// 트랜잭션: 선물이 열려 있는지 -> 적립이 충분한지 -> 차감 -> sold
+// 두 명이 동시에 눌러도 한 명만 산다 (나머지는 409).
 router.post("/groups/:gid/gifts/:giftId/buy", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -225,9 +211,7 @@ router.post("/groups/:gid/gifts/:giftId/buy", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups/:gid/gifts/:giftId/received — 받았어요 (산 사람만)
-// ═════════════════════════════════════════════════════════════
+// POST /groups/:gid/gifts/:giftId/received - 받았어요 (산 사람만)
 router.post("/groups/:gid/gifts/:giftId/received", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -243,7 +227,7 @@ router.post("/groups/:gid/gifts/:giftId/received", verifyToken, async (req, res)
       const g = gSnap.data();
       if (g.status === "open") return { status: 409, error: "아직 팔리지 않은 선물이에요" };
       if (g.buyerId !== userId) return { status: 403, error: "선물을 산 사람만 누를 수 있어요" };
-      if (g.status === "received") return { gift: g, changed: false }; // 이미 받음 — 그대로 200
+      if (g.status === "received") return { gift: g, changed: false }; // 이미 받음 - 그대로 200
       tx.update(gRef, { status: "received", receivedAt: now });
       return { gift: { ...g, status: "received", receivedAt: now }, changed: true };
     });
@@ -270,14 +254,10 @@ router.post("/groups/:gid/gifts/:giftId/received", verifyToken, async (req, res)
   }
 });
 
-// ─────────────────────────────────────────────────────────────
-// 탈퇴 뒤처리 (routes/invites.js leaveGroup 이 부른다)
-//   마지막 멤버가 나가 그룹이 사라졌을 때 선물을 전부 지운다.
-//   [12/5] 그 밖의 정리(걸어 둔 선물 삭제 · 판 사람이 나가면 환불 · 산 사람이 나가면 삭제)는
-//   탈퇴와 한 트랜잭션이어야 해서 utils/giftLeave.js 로 옮겼다 (POINTS_API.md §11-8).
-// ─────────────────────────────────────────────────────────────
+// 그룹이 없어질 때(마지막 멤버 탈퇴) 선물을 전부 지운다. invites.js 의 leaveGroup 이 부른다.
+// 탈퇴할 때 환불/삭제는 탈퇴와 같은 트랜잭션이어야 해서 utils/giftLeave.js 에 있다.
 async function onMemberLeft(gid, userId, groupDeleted = false) {
-  if (!groupDeleted) return 0; // [12/5] 나머지 정리는 탈퇴 트랜잭션 안에서 한다 (utils/giftLeave.js)
+  if (!groupDeleted) return 0; // 나머지 정리는 탈퇴 트랜잭션 안에서 한다 (utils/giftLeave.js)
   const all = await giftsRef(gid).get();
   await Promise.all(all.docs.map((d) => d.ref.delete()));
   return all.size;

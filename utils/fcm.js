@@ -1,19 +1,13 @@
-// ─────────────────────────────────────────────────────────────
-// utils/fcm.js — FCM data message 발송 (다중 기기 동기화)
-//
-// 서버 → 앱 방향으로 "먼저 말을 거는" 유일한 수단.
-// REST 는 앱이 요청해야만 응답할 수 있고, Socket.IO 는 앱이 죽으면 끊긴다.
-// FCM 은 안드로이드 OS 가 구글과 상시 유지하는 연결을 빌려 쓰므로 앱이 꺼져 있어도 도착한다.
-//
-// 보내는 내용은 데이터가 아니라 "지금 REST 를 호출해라" 라는 신호 한 단어:
-//   { type: "FLUSH" }         — 미전송 스크롤이 있으면 지금 POST /userlogs 해라
-//   { type: "COUNT_UPDATED" } — 서버 합계가 바뀌었다, GET /sync 를 다시 불러라
-// ─────────────────────────────────────────────────────────────
+// FCM data message 발송 (같은 계정의 다른 기기에게)
+// 서버가 앱에 먼저 알려야 할 때 쓴다. 앱이 꺼져 있어도 도착한다.
+// 내용은 데이터가 아니라 신호만 보낸다.
+//   FLUSH          안 보낸 스크롤이 있으면 지금 올려라
+//   COUNT_UPDATED  합계가 바뀌었으니 /sync 를 다시 불러라
 
 const { db, admin } = require("./firebase");
 const logger = require("./logger");
 
-// COUNT_UPDATED 를 받을 자격 — 최근 2분 안에 GET /sync 를 부른 기기.
+// COUNT_UPDATED 를 받을 자격 - 최근 2분 안에 GET /sync 를 부른 기기.
 // = "지금 타겟 앱을 보고 있는 기기". 앱은 쇼츠를 보는 동안 1분마다 sync 하므로
 //   2분이면 한 번은 걸린다(한 번 놓쳐도 살아남는 여유).
 const RECENT_SYNC_MS = 2 * 60 * 1000;
@@ -78,7 +72,7 @@ async function sendDataToOtherDevices(
   for (const [k, v] of Object.entries(extra)) data[k] = String(v);
 
   try {
-    // sendEachForMulticast — 여러 토큰에 한 번에 발송.
+    // sendEachForMulticast - 여러 토큰에 한 번에 발송.
     // firebase-admin v13 의 현재 API (구버전의 sendMulticast 는 v13 에 없음).
     const resp = await admin.messaging().sendEachForMulticast({
       tokens: targets.map((t) => t.token),
@@ -86,9 +80,9 @@ async function sendDataToOtherDevices(
       android: { priority: "high" }, // 삼성 절전 모드에서 몇 분씩 밀리는 것 방지
     });
 
-    // 죽은 토큰 정리 — 앱을 지운 기기의 토큰은 앞으로도 영원히 실패한다.
+    // 죽은 토큰 정리 - 앱을 지운 기기의 토큰은 앞으로도 영원히 실패한다.
     // 그냥 두면 매번 발송을 시도하느라 느려지므로 fcmToken 을 null 로 비운다.
-    // (문서 자체는 남긴다 — 설정 화면 목록과 G11 표시에 필요)
+    // (문서 자체는 남긴다 - 설정 화면 목록과 G11 표시에 필요)
     const cleanups = [];
     resp.responses.forEach((r, i) => {
       // responses[i] 는 targets[i] 의 결과
@@ -116,7 +110,7 @@ async function sendDataToOtherDevices(
     );
     return { sent: resp.successCount, failed: resp.failureCount };
   } catch (err) {
-    // 네트워크 장애 · 권한 문제 등. 앱 응답에는 영향 없음.
+    // 네트워크 장애, 권한 문제 등. 앱 응답에는 영향 없음.
     logger.error(`FCM ${type} 발송 실패 — userId: ${userId}, ${err.message}`);
     return { sent: 0, failed: targets.length };
   }

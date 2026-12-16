@@ -1,16 +1,11 @@
-// ─────────────────────────────────────────────────────────────
-// utils/giftLeave.js — 주고받기 전에 한쪽이 그룹을 나갈 때 선물 정리 (12/5, POINTS_API.md §11-8)
-//
-// 전에는 판 사람이 전달 전에 나가면 산 사람이 포인트만 쓰고 선물을 못 받았다. 탈퇴를 막는 대신 탈퇴할 때 정리한다.
-// 대상: 나가는 사람이 낀 status "sold" 선물 전부 ("received" 는 건드리지 않는다)
-//   판 사람이 나감 → 산 사람의 savedPoints += price (환불) → 선물 삭제 → 산 사람에게 GIFT_REFUNDED
-//   산 사람이 나감 → 선물 삭제 (거래가 끝난 것으로 친다. 다시 열지 않는다. 환불 없음) → 판 사람에게 GIFT_RETURNED
-//   나가는 사람이 걸어 둔 열린 선물 → 삭제 (전부터 하던 것)
-// **탈퇴와 한 트랜잭션**으로 한다 — 환불만 되고 선물이 남거나 그 반대가 되지 않게.
-//   planLeave(tx, …) 는 읽기만 한다 (Firestore 트랜잭션은 읽기를 전부 먼저 해야 한다). 돌려준 plan.apply(tx) 가 쓰기.
-// 알려진 틈: 실제로는 전달했는데 산 사람이 "받았어요" 를 안 누른 채 판 사람이 나가면 산 사람은 선물도 받고 포인트도 돌려받는다.
-//   같은 그룹은 아는 사이라는 전제라 그대로 둔다.
-// ─────────────────────────────────────────────────────────────
+// 주고받기 전에 한쪽이 그룹을 나갈 때 선물 정리
+// 대상은 나가는 사람이 관련된 "sold" 선물 ("received" 는 그대로 둔다)
+//   판 사람이 나감 -> 산 사람에게 포인트 환불, 선물 삭제, GIFT_REFUNDED
+//   산 사람이 나감 -> 선물 삭제 (환불 없음, 다시 열지 않음), GIFT_RETURNED
+//   나가는 사람이 걸어 둔 열린 선물 -> 삭제
+// 탈퇴와 같은 트랜잭션으로 한다. 환불만 되고 선물이 남으면 안 되기 때문.
+// planLeave 는 읽기만 하고 apply 가 쓴다 (트랜잭션에서는 읽기를 먼저 다 해야 함).
+// 한계: 실제로 줬는데 받았어요를 안 누른 채 판 사람이 나가면 산 사람은 선물도 받고 환불도 받는다.
 
 const { db } = require("./firebase");
 const logger = require("./logger");
@@ -21,12 +16,12 @@ const { pushToUsers } = require("./groupPush");
 const giftsRef = (gid) => points.groupRef(gid).collection("gifts");
 const memberRef = (gid, uid) => points.groupRef(gid).collection("members").doc(uid);
 
-// 트랜잭션 안에서 — 읽기만. 나가는 사람이 낀 선물과, 환불받을 사람들의 멤버 문서를 읽는다
+// 트랜잭션 안에서 - 읽기만. 나가는 사람이 낀 선물과, 환불받을 사람들의 멤버 문서를 읽는다
 async function planLeave(tx, gid, userId) {
   const owned = await tx.get(giftsRef(gid).where("ownerId", "==", userId));
   const bought = await tx.get(giftsRef(gid).where("buyerId", "==", userId));
   const deletes = []; // 지울 선물 ref
-  const refunds = new Map(); // buyerId → { amount, gifts: [...] }
+  const refunds = new Map(); // buyerId -> { amount, gifts: [...] }
   const notices = []; // 트랜잭션 뒤에 보낼 알림
 
   owned.forEach((d) => {
@@ -49,7 +44,7 @@ async function planLeave(tx, gid, userId) {
     notices.push({ type: "GIFT_RETURNED", to: g.ownerId, gift: { giftId: d.id, ...g } });
   });
 
-  // 환불받을 사람의 멤버 문서 (이미 나간 사람이면 환불할 곳이 없다 — 선물만 지운다)
+  // 환불받을 사람의 멤버 문서 (이미 나간 사람이면 환불할 곳이 없다 - 선물만 지운다)
   const buyerSnaps = [];
   for (const buyerId of refunds.keys()) buyerSnaps.push(await tx.get(memberRef(gid, buyerId)));
 
@@ -72,7 +67,7 @@ async function planLeave(tx, gid, userId) {
   };
 }
 
-// 트랜잭션이 끝난 뒤 — 알림 보내기. 실패해도 탈퇴는 이미 끝났다
+// 트랜잭션이 끝난 뒤 - 알림 보내기. 실패해도 탈퇴는 이미 끝났다
 async function sendNotices(gid, groupName, leaverId, notices) {
   if (!notices || notices.length === 0) return;
   try {
@@ -108,11 +103,8 @@ async function sendNotices(gid, groupName, leaverId, notices) {
   }
 }
 
-// ─────────────────────────────────────────────────────────────
-// 이미 남아 있는 기록 정리 — 그룹마다 한 번만 (groups.giftCleanupAt). 정산 sweeper 가 서버 켜질 때 부른다.
-//   이 규칙 전에 한쪽이 나간 "sold" 선물(ownerLeft · buyerLeft 표시가 있거나 한쪽이 멤버가 아닌 것)을 같은 규칙으로 정리.
-//   판 사람이 없으면 산 사람에게 환불하고 삭제, 산 사람이 없으면 삭제. 오래된 일이라 알림은 보내지 않는다.
-// ─────────────────────────────────────────────────────────────
+// 예전 기록 정리 - 그룹마다 한 번만 (groups.giftCleanupAt)
+// 이 규칙을 만들기 전에 한쪽이 나간 "sold" 선물을 같은 규칙으로 정리한다. 알림은 안 보낸다.
 async function cleanupOnce(gid, now = Date.now()) {
   const gRef = points.groupRef(gid);
   const done = await db.runTransaction(async (tx) => {

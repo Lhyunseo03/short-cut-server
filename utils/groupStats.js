@@ -1,24 +1,17 @@
-// ─────────────────────────────────────────────────────────────
-// utils/groupStats.js — 그룹 화면용 숫자 계산 (6주차, G4 · G5 · G6 · G11)
-//
-// 서버는 **숫자만** 준다. 순위 · 빨강/초록 · "3분 전" 같은 표시는 앱이 한다 (9/25 합의).
-//
-// 왜 캐시(멤버 문서의 todayCount)를 안 쓰고 매번 계산하나 —
-//   lastHourCount 는 "지금부터 1시간 전까지" 라서 업로드가 없어도 시간이 지나면 줄어든다.
-//   업로드 때 저장해 둔 값은 그 순간에만 맞고, 자정이 지나도 todayCount 가 남는다.
-//   그래서 읽을 때 userLogs 를 직접 센다. 구성원마다 쿼리 1번씩 **동시에** 보내므로
-//   10명이어도 쿼리 1번 시간과 비슷하다 (NFR: 10명 그룹 2초 안).
-//   같은 그룹을 여러 명이 열어도 읽기가 몰리지 않게 5초 메모리 캐시를 둔다.
-//   [12/5] 15초 → 5초. 앱이 그룹 화면을 10초마다 새로 받게 바뀌어서, 15초면 새로 받아도 같은 숫자가 왔다 (다른 사람 횟수가 늦게 뜸)
-// ─────────────────────────────────────────────────────────────
+// 그룹 화면에 보여줄 숫자 계산
+// 서버는 숫자만 주고 순위, 색 같은 표시는 앱이 한다.
+// 저장해 둔 값을 안 쓰고 읽을 때마다 userLogs 를 세는 이유:
+//   최근 1시간 횟수는 시간이 지나면 줄어들어서 저장해 둔 값이 금방 틀린다.
+// 멤버마다 쿼리를 동시에 보내서 10명이어도 오래 걸리지 않는다.
+// 같은 그룹은 5초 동안 결과를 메모리에 캐시한다.
 
 const { db } = require("./firebase");
 const { toKSTDateString, startOfKSTDay } = require("./time");
-// 11/5 포인트 — 점수 · 대기 · 오늘 수상 가능 여부
+// 포인트: 점수, 대기, 오늘 수상 가능 여부
 const points = require("./points");
 const presence = require("./presence");
 
-// 멤버 행에 이번 주 점수 · 대기를 붙인다. 점수는 캐시하지 않는다 — 멤버 문서를 매번 새로 읽으므로
+// 멤버 행에 이번 주 점수, 대기를 붙인다. 점수는 캐시하지 않는다 - 멤버 문서를 매번 새로 읽으므로
 // 벌금이 깎이면 다음 새로고침에 바로 보인다.
 function withPoints(row, m, now) {
   const wk = points.weekKey(now);
@@ -26,7 +19,7 @@ function withPoints(row, m, now) {
     ...row,
     points: points.pointsOf(m.member, wk),
     waiting: points.isWaiting(m.member, wk),
-    // [11/19] 적립 포인트 · 선물을 건 적 있나 (POINTS_API.md §2-4 · §11)
+    // 적립 포인트, 선물을 건 적 있나 (POINTS_API.md §2-4, §11)
     savedPoints: points.savedOf(m.member),
     giftRegistered: !!(m.member && m.member.giftRegistered),
   };
@@ -35,8 +28,8 @@ function withPoints(row, m, now) {
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const CACHE_TTL_MS = 5 * 1000;
 
-// 한 사람의 오늘 합계 · 최근 1시간 합계 · 마지막 스크롤 시각 (기기 구분 없이 합산)
-//   perDevice: { deviceId: 그 기기의 마지막 업로드 시각 } — 구성원 상세의 기기별 줄에 씀
+// 한 사람의 오늘 합계, 최근 1시간 합계, 마지막 스크롤 시각 (기기 구분 없이 합산)
+//   perDevice: { deviceId: 그 기기의 마지막 업로드 시각 } - 구성원 상세의 기기별 줄에 씀
 async function liveCounts(userId, now) {
   const dayStart = startOfKSTDay(toKSTDateString(now));
   const hourStart = now - ONE_HOUR_MS;
@@ -66,12 +59,12 @@ async function liveCounts(userId, now) {
   return { todayCount, lastHourCount, latestLogAt: latest, perDevice };
 }
 
-// 한 사람의 기기 목록 요약 (G11)
-//   lastSeenAt    기기들 중 가장 최근 신호 (heartbeat · sync · register)
+// 한 사람의 기기 목록 요약
+//   lastSeenAt    기기들 중 가장 최근 신호 (heartbeat, sync, register)
 //   permissionsOk 로그인 중인 기기 중 하나라도 false 면 false, 전부 true 면 true, 모르면 null
 //   loggedOut     기기가 있고 전부 로그아웃이면 true
 async function deviceSummary(userId, snapIn = null) {
-  // [11/12] 이미 읽은 기기 목록이 있으면 그걸 쓴다 (그룹 현황에서 수상 판정과 같이 쓰려고)
+  // 이미 읽은 기기 목록이 있으면 그걸 쓴다 (그룹 현황에서 수상 판정과 같이 쓰려고)
   const snap =
     snapIn ||
     (await db.collection("users").doc(userId).collection("devices").get());
@@ -119,10 +112,10 @@ function maxOrNull(a, b) {
 
 // 그룹 구성원 전부의 숫자. 5초 캐시.
 //   members: [{ userId, displayName, joinedAt }]  (이름은 호출하는 쪽에서 합쳐 넘긴다)
-const cache = new Map(); // gid → { at, key, rows }
-// [11/12 부하 테스트] 캐시가 비었을 때 10명이 동시에 부르면 10명 다 따로 계산했다 (10배 읽기 → 3~4초).
-//   같은 그룹 · 같은 멤버 계산이 이미 돌고 있으면 그 결과를 같이 기다린다.
-const inflight = new Map(); // gid → { key, promise }
+const cache = new Map(); // gid -> { at, key, rows }
+// 캐시가 비었을 때 10명이 동시에 부르면 10명 다 따로 계산했다 (10배 읽기 -> 3~4초).
+//   같은 그룹, 같은 멤버 계산이 이미 돌고 있으면 그 결과를 같이 기다린다.
+const inflight = new Map(); // gid -> { key, promise }
 async function memberRows(gid, members, now = Date.now()) {
   const key = members
     .map((m) => m.userId)
@@ -148,7 +141,7 @@ async function memberRows(gid, members, now = Date.now()) {
       }
     }
   }
-  // 캐시는 숫자만 재사용한다. 이름 · 점수는 매번 지금 값으로 — 닉네임을 바꾸면 캐시가 끝나길 기다리지 않고 바로 보이게
+  // 캐시는 숫자만 재사용한다. 이름, 점수는 매번 지금 값으로 - 닉네임을 바꾸면 캐시가 끝나길 기다리지 않고 바로 보이게
   return raw.map((r) =>
     withPoints(
       {
@@ -167,7 +160,7 @@ async function computeRows(members, now) {
   const date = toKSTDateString(now);
   return Promise.all(
     members.map(async (m) => {
-      // 멤버마다 읽기 3개를 한꺼번에: 오늘 기록 · 사용자 문서 · 기기 목록 (예전엔 사용자 문서 · 기기 목록을 두 번씩 읽었다)
+      // 멤버마다 읽기 3개를 한꺼번에: 오늘 기록, 사용자 문서, 기기 목록 (예전엔 사용자 문서, 기기 목록을 두 번씩 읽었다)
       const uRef = db.collection("users").doc(m.userId);
       const [c, uSnap, devSnap] = await Promise.all([
         liveCounts(m.userId, now),
@@ -190,7 +183,7 @@ async function computeRows(members, now) {
         permissionsOk: dv.permissionsOk,
         loggedOut: dv.loggedOut,
         loggedOutAt: dv.loggedOutAt,
-        // 오늘(지금까지) 수상 가능한가 — false 면 앱이 "오늘 제외" 뱃지 (로그아웃 · 권한 꺼짐 30분 · 공백 3시간)
+        // 오늘(지금까지) 수상 가능한가 - false 면 앱이 "오늘 제외" 뱃지 (로그아웃, 권한 꺼짐 30분, 공백 3시간)
         eligible: el.eligible,
         ineligibleReasons: el.reasons,
         countsUpdatedAt: now,
@@ -199,7 +192,7 @@ async function computeRows(members, now) {
   );
 }
 
-// 테스트·탈퇴 직후 등에서 캐시를 비울 때
+// 테스트, 탈퇴 직후 등에서 캐시를 비울 때
 function invalidate(gid) {
   cache.delete(gid);
   inflight.delete(gid);
@@ -216,7 +209,7 @@ async function todayPopupCount(userId, now) {
   return snap.size;
 }
 
-// 그룹 한도가 그날 얼마였나 (9주차 — 투표로 한도가 바뀐 뒤에도 지난 날짜는 그때 한도로 칠하게)
+// 그룹 한도가 그날 얼마였나
 //   goalHistory: [{ from, dailyLimit, hourlyLimit, prevDailyLimit, prevHourlyLimit }] (적용 순)
 function goalOnDate(group, date) {
   const hist = (group.goalHistory || [])
@@ -239,7 +232,7 @@ function goalOnDate(group, date) {
   return g;
 }
 
-// 최근 n일(오늘 포함) 날짜별 합계 — 구성원 상세의 last7Days
+// 최근 n일(오늘 포함) 날짜별 합계 - 구성원 상세의 last7Days
 async function lastNDaysCounts(userId, n, now) {
   const today = toKSTDateString(now);
   const start = startOfKSTDay(today) - (n - 1) * 24 * 60 * 60 * 1000;
@@ -262,7 +255,7 @@ async function lastNDaysCounts(userId, n, now) {
   return out;
 }
 
-// 한 사람의 한 달 날짜별 합계 (G6 — 그룹 한도 기준 일간 통계 달력)
+// 한 사람의 한 달 날짜별 합계 (G6 - 그룹 한도 기준 일간 통계 달력)
 //   month: "YYYY-MM". 미래 날짜는 넣지 않는다.
 async function monthlyDailyCounts(userId, month, now) {
   const start = startOfKSTDay(`${month}-01`);
@@ -296,8 +289,8 @@ async function monthlyDailyCounts(userId, month, now) {
   return days;
 }
 
-// 11/5 — 한 사람의 하루 (개인 /stats/{uid}/daily 와 같은 모양, POINTS_API.md §10)
-//   totalScroll · hourlyGraph [{hour, scrollCount}] 24칸 · byPlatform
+// 한 사람의 하루 (개인 /stats/{uid}/daily 와 같은 모양, POINTS_API.md §10)
+//   totalScroll, hourlyGraph [{hour, scrollCount}] 24칸, byPlatform
 async function dayStats(userId, date) {
   const start = startOfKSTDay(date);
   const end = start + 24 * 60 * 60 * 1000;

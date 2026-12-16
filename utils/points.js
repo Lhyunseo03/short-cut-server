@@ -1,32 +1,22 @@
-// ─────────────────────────────────────────────────────────────
-// utils/points.js — 그룹 포인트 장부 (11/5, POINTS_API.md)
-//
-// 점수는 주(월요일 시작)마다 따로 센다. 멤버 문서에 주별로 저장한다.
-//   groups/{gid}/members/{uid}
-//     weekPoints   { "2026-11-02": 880, ... }   그 주 점수. 키가 없으면 1,000 (그 주에 아직 변화 없음)
-//     waitingWeek  "2026-11-02"                가입한 주. 그 주 동안은 대기(점수 없음). 만든 사람 · 옛 멤버는 없음
-//   → 월요일 리셋을 따로 "쓰지" 않아도 새 주 키가 없으니 저절로 1,000 이 된다.
-//   → 대기도 따로 풀지 않아도 다음 주엔 waitingWeek 가 지난 주라 저절로 참가.
-//     savedPoints  450                        적립 포인트 (11/19, POINTS_API.md §2-4). 정산에서 받은 벌금통을 계속 쌓는 값.
-//                                             월요일에도 그대로. 선물을 사면 줄어든다. 탈퇴하면 멤버 문서와 함께 사라진다
-//     giftRegistered true · giftWeek "2026-11-16"   선물을 한 번이라도 걸었나 · 처음 건 주 (§11)
-//     openGiftId   "g_…"                      지금 걸려 있는(안 팔린) 내 선물. 한 사람 1개
-//   [11/19] 선물을 걸어야 참가 (§11-4): GIFT_START_WEEK 뒤에 가입한 사람은 선물을 건 **다음 주**부터 참가.
-//     그 전부터 참가 중이던 사람은 그대로 참가 (대기로 내리지 않는다).
-//   groups/{gid}/gifts/{giftId}   선물 (routes/gifts.js)
-//   주별로 나눈 이유: 일요일 정산(월요일 00:05)이 지난주 점수에 지급해야 하는데, 그 사이 월요일 00:01 에
-//   온 벌금은 이번 주에서 빠져야 한다. 점수가 칸 하나면 둘이 섞인다.
-//
-//   groups/{gid}/potDays/{YYYY-MM-DD}
-//     fines       그날 벌금 합계
-//     carriedIn   전날 정산에서 넘어온 몫
-//     settled     정산 끝났나 · settledAt · winners [{userId, nickname, scrolls, received}] · carriedOut
-//   groups/{gid}  lastSettledDate · lastWeek { weekStart, ranking[] }
-//
-//   groups/{gid}/alerts/{alertId}            앱이 보낸 alert 1건 (재전송 중복 막기 + 그룹원 일간 통계의 팝업 시각)
-//   groups/{gid}/alertKeys/{uid}_{type}_{stage}   기기 두 대 중복 막기 — 마지막으로 센 시각 · 날짜
-//   groups/{gid}/pushKeys/{uid}_{date}_daily | _hourly_{HH}   다른 멤버 푸시는 일간 1/일 · 시간당 1/시
-// ─────────────────────────────────────────────────────────────
+// 그룹 포인트
+// 점수는 주(월요일 시작)마다 따로 저장한다.
+// groups/{gid}/members/{uid}
+//   weekPoints   { "2026-11-02": 880, ... } 그 주 점수. 키가 없으면 1,000
+//   waitingWeek  가입한 주. 그 주는 대기
+//   savedPoints  적립 포인트. 정산에서 받은 만큼 쌓이고 월요일에도 유지. 선물을 사면 줄어든다
+//   giftRegistered, giftWeek  선물을 건 적이 있는지, 처음 건 주
+//   openGiftId   지금 걸려 있는 내 선물
+// 주별로 나눈 이유
+//   새 주에는 키가 없어서 따로 리셋하지 않아도 1,000 이 된다.
+//   월요일 00:05 에 일요일분을 정산할 때 월요일에 들어온 벌금과 섞이지 않는다.
+// groups/{gid}/potDays/{YYYY-MM-DD}
+//   fines      그날 벌금 합계
+//   carriedIn  전날에서 넘어온 금액
+//   settled, settledAt, winners, carriedOut  정산 결과
+// groups/{gid}  lastSettledDate, lastWeek { weekStart, ranking[] }
+// groups/{gid}/alerts/{alertId}                 앱이 보낸 alert (재전송 거르기, 팝업 시각)
+// groups/{gid}/alertKeys/{uid}_{type}_{stage}   기기 두 대 중복 거르기
+// groups/{gid}/pushKeys/...                     다른 멤버 푸시 횟수 제한
 
 const { db } = require("./firebase");
 const { toKSTDateString, startOfKSTDay } = require("./time");
@@ -40,7 +30,7 @@ const KEEP_WEEKS = 3;
 const groupRef = (gid) => db.collection("groups").doc(gid);
 const potRef = (gid, date) => groupRef(gid).collection("potDays").doc(date);
 
-// [11/19] 이 주(월요일 날짜)부터 가입한 사람은 선물을 걸어야 참가한다. 배포한 주로 맞춘다.
+// 이 주(월요일 날짜)부터 가입한 사람은 선물을 걸어야 참가한다. 배포한 주로 맞춘다.
 //   그 전 주에 가입해 이미 참가 중인 사람은 해당 없음 (대기로 내리지 않는다)
 const GIFT_START_WEEK = process.env.GIFT_START_WEEK || "2026-11-16";
 

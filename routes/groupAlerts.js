@@ -1,21 +1,11 @@
-// ─────────────────────────────────────────────────────────────
-// routes/groupAlerts.js — 그룹 한도 초과 알림 · 넛지 (7주차, G7 · G8)
-//
-// POST /groups/:gid/alerts  { type | kind: "daily"|"hourly", count }
-//   앱이 "내가 이 그룹 한도를 넘었다" 고 보고 → 나머지 멤버에게 FCM GROUP_ALERT
-//   (넘은 본인은 앱이 G2 확인 팝업을 띄운다 — 서버는 본인에게 안 보낸다)
-//
-// POST /groups/:gid/nudge   { targetId | targetUserId, message? }
-//   지금 시간당 그룹 한도를 넘고 있는 멤버에게 FCM NUDGE (앱 화면의 이름은 "알림 보내기")
-//   [12/5] message(1~30자, 선택)를 같이 보낼 수 있다. 푸시 data 에 senderNickname · message 를 싣고 title 은 안 보낸다
-//
+// 그룹 한도 초과 알림(벌금), 알림 보내기
+// POST /groups/:gid/alerts  한도를 넘은 앱이 보낸다 -> 벌금 처리 + 다른 멤버에게 푸시
+// POST /groups/:gid/nudge   한도를 넘은 멤버에게 알림 보내기 (메시지 30자까지)
 // Firestore
-//   groups/{gid}/alerts/{uid}_{YYYY-MM-DD}_daily        ← 일간: 그룹당 하루 1번
-//   groups/{gid}/alerts/{uid}_{YYYY-MM-DD}_hourly_{HH}  ← 시간당: 그룹당 시(clock hour)당 1번
-//     문서 ID 를 이렇게 정해 두면 앱이 재전송해도 create() 가 "이미 있음" 으로 실패해서
-//     **두 번째 푸시가 안 나간다** (NFR: 그룹 알림 중복 없음)
-//   groups/{gid}/nudges/{from}_{to}  { lastAt }          ← 보낸 사람–받는 사람 쌍당 10분 1번
-// ─────────────────────────────────────────────────────────────
+//   groups/{gid}/alerts/{alertId}                 앱이 보낸 alert (같은 alertId 재전송 거르기)
+//   groups/{gid}/alertKeys/{uid}_{type}_{stage}   기기 두 대가 같은 단계를 보낸 경우 거르기
+//   groups/{gid}/pushKeys/{uid}_{date}_...        다른 멤버 푸시는 하루 1번 / 시간당 1번
+//   groups/{gid}/nudges/{from}_{to}               알림 보내기 10분 제한
 
 const express = require("express");
 const { db } = require("../utils/firebase");
@@ -26,14 +16,14 @@ const { toKSTDateString } = require("../utils/time");
 const { pushToGroup, pushToUsers } = require("../utils/groupPush");
 const { liveCounts } = require("../utils/groupStats");
 const groupStats = require("../utils/groupStats");
-// 11/5 포인트 — 벌금 장부 (utils/points.js)
+// 포인트: 벌금 장부 (utils/points.js)
 const points = require("../utils/points");
 const { startOfKSTDay } = require("../utils/time");
 
 const router = express.Router();
 
 const NUDGE_INTERVAL_MS = 10 * 60 * 1000; // G7: 쌍당 10분
-const NUDGE_MESSAGE_MAX = 30; // [12/5] 알림에 같이 보내는 메시지 글자 수
+const NUDGE_MESSAGE_MAX = 30; // 알림에 같이 보내는 메시지 글자 수
 const KST_OFFSET = 9 * 60 * 60 * 1000;
 
 function groupRef(gid) {
@@ -52,19 +42,16 @@ async function loadAsMember(gid, userId) {
   return { g: g.data() };
 }
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups/:gid/alerts — 그룹 한도 팝업 1건 = 벌금 (G8 + 11/5 포인트, POINTS_API.md §1)
-//   { alertId, type: "hourly"|"daily", count, stage, at }
-//   → 200 { status, points, delta, sent, reason? }
-//      points = 이 그룹에서 내 이번 주 점수(차감 후, 대기면 null) · delta = 이번 차감(0 = 안 깎음)
-// ═════════════════════════════════════════════════════════════
-// 차감 안 하는 경우 (delta 0)
-//   below-limit     count < 그룹 한도 (진짜 초과가 아님 — 기록도 안 남김)
-//   duplicate       같은 alertId 가 이미 있음 (앱 재전송)
-//   duplicate-stage 기기 두 대가 같은 단계를 따로 보냄 — 같은 (사람, 종류, 단계)가
-//                   시간당은 60분 안, 일간은 같은 날 (11/3 정은 추가)
-//   waiting         주중 가입자 (그 주는 게임 밖)
-// 차감은 alert 마다, 다른 멤버 푸시는 예전처럼 일간 하루 1번 · 시간당 시(時)마다 1번.
+// POST /groups/:gid/alerts  { alertId, type: "hourly"|"daily", count, stage, at }
+// 그룹 한도 팝업 1번 = 벌금 1번 (시간당 10점, 일간 100점)
+// 응답: { status, points, delta, sent, reason? }
+//   points 내 이번 주 점수 (대기면 null), delta 이번에 깎인 점수
+// 안 깎는 경우 (delta 0)
+//   below-limit      실제로 한도를 안 넘음
+//   duplicate        같은 alertId 를 이미 받음
+//   duplicate-stage  다른 기기가 같은 단계를 이미 보냄 (시간당 60분 안, 일간 같은 날)
+//   waiting          대기 중인 멤버
+// 다른 멤버에게 가는 푸시는 일간 하루 1번, 시간당 1시간에 1번만.
 const ALERT_ID_RE = /^[A-Za-z0-9_-]{8,100}$/;
 const MAX_AT_AGE_MS = 8 * 24 * 60 * 60 * 1000; // 앱은 7일 지난 alert 는 버린다
 
@@ -72,7 +59,7 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
     const { gid } = req.params;
-    const kind = req.body.type ?? req.body.kind; // 앱 코드는 type, 편지엔 kind — 둘 다 받는다
+    const kind = req.body.type ?? req.body.kind; // 앱 코드는 type, 편지엔 kind - 둘 다 받는다
     const count = req.body.count;
 
     if (kind !== "daily" && kind !== "hourly") {
@@ -90,20 +77,20 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
     if (m.error) return res.status(m.status).json({ error: m.error });
 
     const now = Date.now();
-    // 팝업 시각 — 앱 TrustedClock. 이상한 값이면 지금으로 (미래 5분 이상 · 8일 이상 지난 값)
+    // 팝업 시각 - 앱 TrustedClock. 이상한 값이면 지금으로 (미래 5분 이상, 8일 이상 지난 값)
     const rawAt = req.body.at;
     const at =
       typeof rawAt === "number" && rawAt <= now + 5 * 60 * 1000 && rawAt >= now - MAX_AT_AGE_MS ? rawAt : now;
     const date = toKSTDateString(at);
     const hh = String(new Date(at + KST_OFFSET).getUTCHours()).padStart(2, "0");
-    // alertId 를 안 보내는 옛 앱은 예전 규칙(일간 1/일 · 시간당 1/시)으로 묶는다
+    // alertId 를 안 보내는 옛 앱은 예전 규칙(일간 1/일, 시간당 1/시)으로 묶는다
     const alertId =
       req.body.alertId ?? (kind === "daily" ? `legacy_${userId}_${date}_daily` : `legacy_${userId}_${date}_hourly_${hh}`);
 
     const limit = kind === "daily" ? m.g.goal?.dailyLimit : m.g.goal?.hourlyLimit;
     const curWeek = points.weekKey(now);
     // 앱은 count >= 한도 일 때 보낸다. 그 아래면 넘은 게 아니므로 아무것도 안 한다.
-    // 서버 카운트로 다시 확인하지는 않는다 — 업로드가 1분 늦게 도착해 진짜 초과를 거절할 수 있어서.
+    // 서버 카운트로 다시 확인하지는 않는다 - 업로드가 1분 늦게 도착해 진짜 초과를 거절할 수 있어서.
     if (!Number.isInteger(limit) || count < limit) {
       const me = await groupRef(gid).collection("members").doc(userId).get();
       return res.json({
@@ -119,7 +106,7 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
     const candidates = [...new Set([date, points.nextDate(date), toKSTDateString(now)])].sort();
 
     const result = await db.runTransaction(async (tx) => {
-      // ── 읽기 전부 먼저 ──
+      // 읽기 전부 먼저
       const aSnap = await tx.get(aRef);
       const mSnap = await tx.get(mRef);
       const kSnap = kRef ? await tx.get(kRef) : null;
@@ -133,7 +120,7 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
       }
 
       let i = candidates.findIndex((d, idx) => d >= date && !(pSnaps[idx].exists && pSnaps[idx].data().settled));
-      if (i < 0) i = candidates.length - 1; // 셋 다 정산됐을 일은 없지만 — 그럼 오늘로
+      if (i < 0) i = candidates.length - 1; // 셋 다 정산됐을 일은 없지만 - 그럼 오늘로
       const potDate = candidates[i];
       const wk = points.weekKey(startOfKSTDay(potDate));
 
@@ -166,7 +153,7 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
     if (result.delta !== 0) groupStats.invalidate(gid);
     const myPoints = points.pointsOf(result.member, curWeek);
 
-    // ── 다른 멤버 푸시: 예전 규칙 그대로 (일간 하루 1번 · 시간당 시마다 1번) ──
+    // 다른 멤버 푸시: 예전 규칙 그대로 (일간 하루 1번, 시간당 시마다 1번)
     let sent = false;
     if (result.reason !== "duplicate") {
       const pushId = kind === "daily" ? `${userId}_${date}_daily` : `${userId}_${date}_hourly_${hh}`;
@@ -204,16 +191,14 @@ router.post("/groups/:gid/alerts", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups/:gid/nudge — 알림 보내기 (G7, 코드 · FCM type 이름은 NUDGE 그대로)
-// ═════════════════════════════════════════════════════════════
-// 조건 ① 둘 다 이 그룹 멤버 ② 자기 자신 아님
-//      ③ 대상이 **지금** 시간당 그룹 한도에 닿아 있음 (최근 1시간 ≥ 시간당 한도 — 앱의 종 표시와 같은 기준)
-//         → 그만 보면 1시간 안에 저절로 대상에서 빠진다. 하루 종일 독촉당하지 않는다
-//      ④ 같은 사람에게 10분 안에 또 못 보냄 (쌍마다 따로 — A→C 와 B→C 는 독립)
-// [12/5] message — 30자까지 한마디를 같이 보낸다 (선택). 내용은 검사하지 않는다 (같은 그룹은 아는 사이라는 전제).
-//   위 ③ · ④ 가 그대로라 한도를 넘은 사람에게 10분에 한 번만 간다. 글자 수가 넘으면 400 — 10분 제한을 쓰기 전에 거른다.
-// ④는 트랜잭션: 두 번 빠르게 눌러도 한 번만 나간다.
+// POST /groups/:gid/nudge  { targetId, message? } - 알림 보내기
+// 조건
+//   1) 둘 다 이 그룹 멤버
+//   2) 자기 자신이 아님
+//   3) 대상이 지금 시간당 그룹 한도를 넘고 있음 (최근 1시간 >= 한도)
+//   4) 같은 사람에게 10분 안에 또 못 보냄 (보낸 사람-받는 사람 쌍마다)
+// message 는 30자까지. 넘으면 400 이고 10분 제한보다 먼저 검사한다.
+// 4)는 트랜잭션이라 빠르게 두 번 눌러도 한 번만 나간다.
 router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -227,7 +212,7 @@ router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
       return res.status(400).json({ error: "자기 자신에게는 보낼 수 없어요" });
     }
 
-    // [12/5] 메시지 (선택). 앞뒤 공백을 지우고, 비었으면 없는 것으로. 글자 수는 이모지도 1자로 센다
+    // 메시지 (선택). 앞뒤 공백을 지우고, 비었으면 없는 것으로. 글자 수는 이모지도 1자로 센다
     let message = null;
     if (req.body.message !== undefined && req.body.message !== null) {
       if (typeof req.body.message !== "string") {
@@ -277,7 +262,7 @@ router.post("/groups/:gid/nudge", verifyToken, async (req, res) => {
     logger.success(
       `넛지 — gid: ${gid}, ${userId} → ${targetId} (최근 1시간 ${lastHourCount}/${hourlyLimit})` + (message ? `, 메시지 ${Array.from(message).length}자` : ""),
     );
-    // [12/5] 제목은 안 보낸다 (앱이 그룹 이름으로 만든다). 앱은 senderNickname · message 로 문구를 만들고,
+    // 제목은 안 보낸다 (앱이 그룹 이름으로 만든다). 앱은 senderNickname, message 로 문구를 만들고,
     //   body 는 그 칸을 모르는 옛 앱이 그대로 보여 줄 문장. "최근 1시간 N개" 는 뺐다
     pushToUsers([targetId], {
       type: "NUDGE",

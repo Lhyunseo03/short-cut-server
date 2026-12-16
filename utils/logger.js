@@ -1,4 +1,4 @@
-// utils/logger.js — 컬러 콘솔 로거
+// utils/logger.js - 컬러 콘솔 로거
 
 const COLORS = {
   reset:   '\x1b[0m',

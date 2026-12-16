@@ -1,36 +1,22 @@
-// ─────────────────────────────────────────────────────────────
-// routes/invites.js — 초대 / 가입 / 탈퇴 (제안서 G4~G7)
-//
-// 그룹 2단계. 1단계(groups.js)가 만든 그룹에 사람을 들이고 내보낸다.
-//
-// Firestore 경로
-//   invites/{code}
-//     code        6자 대문자+숫자. 헷갈리는 글자(O/0, I/1) 제외
-//     groupId     어느 그룹 초대인가
-//     createdBy   만든 사람 uid
-//     createdAt   생성 시각(ms)
-//     expiresAt   만료 시각(ms). 생성 +24시간
-//
-//   ※ 코드가 문서 ID 다. 같은 코드가 두 번 만들어지는 것을 Firestore 가 막아 준다
-//     (create() 는 이미 있으면 ALREADY_EXISTS 로 실패).
-//
-// 설계 요점
-//   · **가입은 트랜잭션이다.** 마지막 한 자리에 두 사람이 동시에 들어오면
-//     "정원 확인 → 멤버 추가 → memberCount 증가" 사이에 끼어들어 11명이 된다.
-//   · **탈퇴도 트랜잭션이다.** memberCount 를 내리는 것과 멤버 문서를 지우는 것이
-//     따로 놀면 인원수가 영영 어긋난다.
-//   · 마지막 한 명이 나가면 그룹을 지운다. 관리자가 없으므로(G9) 빈 그룹을
-//     정리할 사람이 없고, 아무도 못 들어가는 껍데기만 남는다.
-//   · `GET /invite/{code}` (HTML 랜딩)만 **토큰 없이** 열린다. 링크를 받은 사람은
-//     아직 로그인 전일 수 있기 때문. 그래서 그 경로는 코드로 알 수 있는 최소한만 보여준다.
-// ─────────────────────────────────────────────────────────────
+// 초대 / 가입 / 탈퇴
+// invites/{code}
+//   code        6자 (대문자+숫자, 헷갈리는 O/0, I/1 은 뺌). 문서 ID 로 써서 중복이 안 생긴다
+//   groupId     어느 그룹 초대인지
+//   createdBy   만든 사람 uid
+//   createdAt   만든 시각(ms)
+//   expiresAt   만료 시각(ms). 만든 뒤 24시간
+// 주의할 점
+//   가입과 탈퇴는 트랜잭션으로 한다. 정원 확인, 멤버 추가/삭제, memberCount 변경이
+//   따로 되면 인원수가 틀어진다.
+//   마지막 한 명이 나가면 그룹을 지운다 (관리자가 없어서 빈 그룹을 지울 사람이 없음).
+//   GET /invite/{code} 랜딩 페이지만 토큰 없이 열린다.
 
 const express = require("express");
 const { db, admin } = require("../utils/firebase");
 const logger = require("../utils/logger");
 const { verifyToken } = require("../middleware/auth");
 const { saveNickname, resolveDisplayName, resolveDisplayNames } = require("../utils/nickname");
-// [12/4] 가입할 때 선물을 같이 건다 (POINTS_API.md §11-7)
+// 가입할 때 선물을 같이 건다 (POINTS_API.md §11-7)
 const { parseGift, newGiftDoc, firstGiftFields, GIFT_REQUIRED_ERROR } = require("../utils/giftRules");
 const {
   groupsRef,
@@ -38,12 +24,12 @@ const {
   MAX_MEMBERS_DEFAULT,
   MAX_GROUPS_PER_USER,
 } = require("./groups");
-// [7~9주차] 가입 · 탈퇴를 그룹에 알리고(G10), 투표 중 탈퇴자를 집계에서 뺀다(G9)
+// 가입, 탈퇴를 그룹에 알리고, 투표 중 탈퇴자를 집계에서 뺀다
 const { pushToGroup } = require("../utils/groupPush");
 const groupStats = require("../utils/groupStats");
 const { onMemberLeft } = require("./proposals");
 const { weekKey } = require("../utils/week");
-// [12/5] 탈퇴할 때 주고받는 중인 선물 정리 — 환불 · 삭제를 탈퇴와 한 트랜잭션으로 (POINTS_API.md §11-8)
+// 탈퇴할 때 주고받는 중인 선물 정리 - 환불, 삭제를 탈퇴와 한 트랜잭션으로 (POINTS_API.md §11-8)
 const giftLeave = require("../utils/giftLeave");
 
 const router = express.Router();
@@ -69,19 +55,15 @@ function randomCode() {
   return s;
 }
 
-// 앱이 보낸 코드를 다듬는다. 사용자가 소문자로 치거나 공백·하이픈을 넣을 수 있다.
+// 앱이 보낸 코드를 다듬는다. 사용자가 소문자로 치거나 공백, 하이픈을 넣을 수 있다.
 function normalizeCode(raw) {
   if (typeof raw !== "string") return null;
   const t = raw.trim().toUpperCase().replace(/[\s-]/g, "");
   return CODE_RE.test(t) ? t : null;
 }
 
-// ═════════════════════════════════════════════════════════════
-// POST /invites   { groupId }
-// ═════════════════════════════════════════════════════════════
-// 멤버 누구나 만들 수 있다 (관리자 개념이 없으므로).
-// 초대마다 새 코드를 발급한다 — 한 그룹에 코드가 여럿 살아 있어도 된다.
-// 그래야 "누가 뿌린 코드인지" 가 남고, 하나를 못 쓰게 해도 나머지는 살아 있다.
+// POST /invites  { groupId }
+// 멤버면 누구나 만들 수 있다. 부를 때마다 새 코드를 만든다.
 router.post("/invites", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -109,7 +91,7 @@ router.post("/invites", verifyToken, async (req, res) => {
     const expiresAt = now + INVITE_TTL_MS;
 
     // 코드 충돌은 사실상 안 나지만(32^6 ≈ 10억), 나면 조용히 틀린 그룹에
-    // 넣어 버리는 사고가 되므로 create() 로 막고 몇 번 다시 뽑는다.
+    // 넣어 버리는 사고가 되므로 create 로 막고 몇 번 다시 뽑는다.
     let code = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       const candidate = randomCode();
@@ -142,7 +124,7 @@ router.post("/invites", verifyToken, async (req, res) => {
   }
 });
 
-// 코드로 초대와 그룹을 읽어 온다. 만료·삭제를 한 곳에서 판단하려고 분리.
+// 코드로 초대와 그룹을 읽어 온다. 만료, 삭제를 한 곳에서 판단하려고 분리.
 // 반환: { ok: true, invite, group } 또는 { ok: false, status, error }
 async function loadInvite(rawCode) {
   const code = normalizeCode(rawCode);
@@ -161,7 +143,7 @@ async function loadInvite(rawCode) {
 
   const invite = iDoc.data();
   if (invite.expiresAt <= Date.now()) {
-    // 문서를 지우지는 않는다 — "만료됨" 과 "애초에 없음" 을 구분해 보여줘야
+    // 문서를 지우지는 않는다 - "만료됨" 과 "애초에 없음" 을 구분해 보여줘야
     // 받은 사람이 "링크가 늦었구나" 를 알 수 있다. 정리는 나중에 일괄로.
     return { ok: false, status: 410, error: "만료된 초대 코드입니다" };
   }
@@ -174,11 +156,8 @@ async function loadInvite(rawCode) {
   return { ok: true, code, invite, group: gDoc };
 }
 
-// ═════════════════════════════════════════════════════════════
-// GET /invites/:code — 가입 전 미리보기 (앱용)
-// ═════════════════════════════════════════════════════════════
-// 아직 멤버가 아닌 사람이 부른다. 그래서 멤버 목록·카운트는 주지 않고,
-// 들어갈지 말지 정하는 데 필요한 것만 준다.
+// GET /invites/:code - 가입 전 미리보기
+// 아직 멤버가 아닌 사람이 부르므로 멤버 목록은 주지 않는다.
 router.get("/invites/:code", verifyToken, async (req, res) => {
   try {
     const loaded = await loadInvite(req.params.code);
@@ -187,7 +166,7 @@ router.get("/invites/:code", verifyToken, async (req, res) => {
     }
 
     const g = loaded.group.data();
-    // [12/4] 지금 걸려 있는(안 팔린) 선물 — 가입 창에서 보고 내 선물과 가격을 정한다 (§11-7)
+    // 지금 걸려 있는(안 팔린) 선물 - 가입 창에서 보고 내 선물과 가격을 정한다 (§11-7)
     const [meSnap, giftSnap] = await Promise.all([
       membersRef(loaded.group.id).doc(req.userId).get(),
       groupsRef().doc(loaded.group.id).collection("gifts").where("status", "==", "open").get(),
@@ -206,8 +185,8 @@ router.get("/invites/:code", verifyToken, async (req, res) => {
       code: loaded.code,
       expiresAt: loaded.invite.expiresAt,
       alreadyMember: already, // 앱: true 면 "가입하기" 대신 "열기" 를 보여주면 된다
-      giftRequired: true, // [11/19] 선물을 걸어야 참가 (POINTS_API.md §11) — 앱이 가입 안내창에 한 줄 띄움
-      gifts, // [12/4] 열린 선물 [{ ownerNickname, name, price }]
+      giftRequired: true, // 선물을 걸어야 참가 (POINTS_API.md §11) - 앱이 가입 안내창에 한 줄 띄움
+      gifts, // 열린 선물 [{ ownerNickname, name, price }]
       group: {
         groupId: loaded.group.id,
         name: g.name,
@@ -225,12 +204,9 @@ router.get("/invites/:code", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// POST /groups/join   { code, nickname? }
-// ═════════════════════════════════════════════════════════════
-// **트랜잭션이 꼭 필요한 곳.**
-// 마지막 한 자리에 두 사람이 동시에 들어오면, 둘 다 "9/10 이니까 들어갈 수 있다"
-// 를 읽고 둘 다 추가해 11명이 된다. 읽기와 쓰기를 한 덩어리로 묶어야 한다.
+// POST /groups/join  { code, nickname?, gift }
+// 트랜잭션으로 한다. 마지막 한 자리에 두 명이 동시에 들어오면
+// 둘 다 '9/10'을 읽고 들어와서 11명이 될 수 있다.
 router.post("/groups/join", verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
@@ -241,24 +217,24 @@ router.post("/groups/join", verifyToken, async (req, res) => {
 
     const gid = loaded.group.id;
 
-    // 닉네임은 트랜잭션 밖에서 미리 정한다 — 트랜잭션 안에서 외부 호출(auth)을
+    // 닉네임은 트랜잭션 밖에서 미리 정한다 - 트랜잭션 안에서 외부 호출(auth)을
     // 하면 재시도될 때마다 다시 불려서 느려진다.
     const displayName =
       (await saveNickname(userId, req.body.nickname)) ||
       (await resolveDisplayName(userId));
 
     const now = Date.now();
-    // [12/4] 선물 필수 (§11-7). 이미 멤버면 gift 를 보지 않으므로 검사 결과는 트랜잭션 안에서 쓴다
+    // 선물 필수 (§11-7). 이미 멤버면 gift 를 보지 않으므로 검사 결과는 트랜잭션 안에서 쓴다
     const gift = parseGift(req.body.gift);
 
     const result = await db.runTransaction(async (tx) => {
-      // ── 읽기는 전부 먼저. Firestore 트랜잭션은 쓰기 뒤의 읽기를 허용하지 않는다 ──
+      // 읽기는 전부 먼저. Firestore 트랜잭션은 쓰기 뒤의 읽기를 허용하지 않는다
       const gRef = groupsRef().doc(gid);
       const mRef = membersRef(gid).doc(userId);
       const giftRef = gRef.collection("gifts").doc(`g_${gRef.collection("gifts").doc().id}`);
       const gSnap = await tx.get(gRef);
       const mSnap = await tx.get(mRef);
-      const uSnap = await tx.get(userRef(userId)); // [9주차] 내가 든 그룹 수 (G3: 5개 미만)
+      const uSnap = await tx.get(userRef(userId)); // 내가 든 그룹 수 (G3: 5개 미만)
 
       if (!gSnap.exists)
         return { status: 404, body: { error: "그룹이 사라졌습니다" } };
@@ -278,7 +254,7 @@ router.post("/groups/join", verifyToken, async (req, res) => {
       if (count >= max) {
         return { status: 409, body: { error: `정원이 찼습니다 (${max}명)` } };
       }
-      // [9주차] 한 사람은 그룹 5개까지 (G1 · G3). 트랜잭션 안에서 세야 동시에 두 그룹에 들어가도 6개가 안 된다
+      // 한 사람은 그룹 5개까지. 트랜잭션 안에서 세야 동시에 두 그룹에 들어가도 6개가 안 된다
       const myGroups = (uSnap.exists ? uSnap.data().groupIds : null) || [];
       if (myGroups.length >= MAX_GROUPS_PER_USER) {
         return {
@@ -289,7 +265,7 @@ router.post("/groups/join", verifyToken, async (req, res) => {
         };
       }
 
-      // ── 여기서부터 쓰기 ──
+      // 여기서부터 쓰기
       tx.set(mRef, {
         userId,
         displayName,
@@ -299,10 +275,10 @@ router.post("/groups/join", verifyToken, async (req, res) => {
         lastScrollAt: null,
         countsUpdatedAt: now,
         lastSeenAt: now,
-        // [11/5 포인트] 주중 가입 = 그 주는 대기 (점수 없음 · 벌금 없음 · 순위·벌금통 제외).
+        // 주중 가입 = 그 주는 대기 (점수 없음, 벌금 없음, 순위, 벌금통 제외).
         // 다음 월요일이 되면 waitingWeek 가 지난 주라 저절로 참가 (1,000점). 재가입도 똑같이 대기
         waitingWeek: weekKey(now),
-        // [12/4] 가입하면서 건 선물 — 가입과 등록을 한 트랜잭션으로
+        // 가입하면서 건 선물 - 가입과 등록을 한 트랜잭션으로
         ...firstGiftFields(giftRef.id, weekKey(now), now),
       });
       tx.set(giftRef, newGiftDoc({ ownerId: userId, ownerNickname: displayName, name: gift.name, price: gift.price, now }));
@@ -329,7 +305,7 @@ router.post("/groups/join", verifyToken, async (req, res) => {
     );
     res.status(result.status).json(result.body);
 
-    // [7주차] 새로 들어왔을 때만 (이미 멤버 200 은 제외) 다른 멤버에게 알림
+    // 새로 들어왔을 때만 (이미 멤버 200 은 제외) 다른 멤버에게 알림
     if (result.status === 201) {
       groupStats.invalidate(gid);
       pushToGroup(gid, userId, {
@@ -346,14 +322,11 @@ router.post("/groups/join", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// DELETE /groups/:gid/members/me — 탈퇴
-// ═════════════════════════════════════════════════════════════
-// 자기 자신만 뺄 수 있다. 남을 내보내는 기능은 없다 (관리자가 없으므로 — G9).
-// 마지막 한 명이 나가면 그룹 문서도 지운다. 안 그러면 아무도 못 들어가는
-// 빈 그룹이 영원히 남는다(초대를 만들려면 멤버여야 하므로).
-// [11/12] 탈퇴 본체를 함수로 뺐다 — 계정 삭제(DELETE /users)도 그룹마다 같은 규칙으로 탈퇴시킨다.
-// 반환: { status, body, groupName } (status 404 = 멤버 아님). 뒤처리(알림 · 투표 정리)도 여기서 한다.
+// DELETE /groups/:gid/members/me - 탈퇴
+// 자기 자신만 나갈 수 있다 (남을 내보내는 기능은 없음).
+// 마지막 한 명이 나가면 그룹도 지운다.
+// 계정 삭제(DELETE /users)도 같은 함수를 쓴다.
+// 반환: { status, body, groupName } (404 = 멤버 아님). 알림과 투표 정리도 여기서 한다.
 async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
   const result = await db.runTransaction(async (tx) => {
     const gRef = groupsRef().doc(gid);
@@ -363,7 +336,7 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
     const nameSnap = gSnap.exists ? gSnap.data().name : null;
 
     if (!mSnap.exists) {
-      // 멤버가 아니어도 내 목록에는 남아 있을 수 있다 (예전 데이터) — 목록에서만 뺀다
+      // 멤버가 아니어도 내 목록에는 남아 있을 수 있다 (예전 데이터) - 목록에서만 뺀다
       tx.set(userRef(userId), { groupIds: admin.firestore.FieldValue.arrayRemove(gid) }, { merge: true });
       return { status: 404, body: { error: "이 그룹의 멤버가 아닙니다" } };
     }
@@ -371,15 +344,15 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
     const count = gSnap.exists ? (gSnap.data().memberCount ?? 1) : 1;
     const left = Math.max(0, count - 1);
 
-    // [12/5] 내가 낀 선물 읽기 (쓰기 전에). 마지막 멤버라 그룹이 사라질 때는 필요 없다 — 선물은 뒤에서 통째로 지운다
+    // 내가 낀 선물 읽기 (쓰기 전에). 마지막 멤버라 그룹이 사라질 때는 필요 없다 - 선물은 뒤에서 통째로 지운다
     const giftPlan = left === 0 ? null : await giftLeave.planLeave(tx, gid, userId);
 
-    tx.delete(mRef); // 주간 점수 · 적립 포인트도 같이 사라진다
-    // 판 선물은 산 사람에게 환불하고 삭제, 산 선물은 삭제, 걸어 둔 선물도 삭제 — 탈퇴와 같이 성공하거나 같이 실패한다
+    tx.delete(mRef); // 주간 점수, 적립 포인트도 같이 사라진다
+    // 판 선물은 산 사람에게 환불하고 삭제, 산 선물은 삭제, 걸어 둔 선물도 삭제 - 탈퇴와 같이 성공하거나 같이 실패한다
     if (giftPlan) giftPlan.apply(tx);
     if (gSnap.exists) {
       if (left === 0)
-        tx.delete(gRef); // 마지막 한 명 → 그룹도 정리
+        tx.delete(gRef); // 마지막 한 명 -> 그룹도 정리
       else tx.update(gRef, { memberCount: left });
     }
 
@@ -405,13 +378,13 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
 
   if (result.status >= 400) return result;
 
-  // 마지막 멤버가 나가 그룹이 사라졌으면 남은 선물을 전부 지운다. 그 밖의 정리는 위 트랜잭션에서 끝났다 (12/5, §11-8)
+  // 마지막 멤버가 나가 그룹이 사라졌으면 남은 선물을 전부 지운다. 그 밖의 정리는 위 트랜잭션에서 끝났다
   if (result.body.groupDeleted) {
     await require("./gifts").onMemberLeft(gid, userId, true).catch((err) =>
       logger.error(`탈퇴 선물 정리 실패 — gid: ${gid}, ${err.message}`),
     );
   }
-  // 환불받은 사람 · 거래가 끝난 판 사람에게 알림 (GIFT_REFUNDED · GIFT_RETURNED)
+  // 환불받은 사람, 거래가 끝난 판 사람에게 알림 (GIFT_REFUNDED, GIFT_RETURNED)
   giftLeave.sendNotices(gid, result.groupName, userId, result.giftNotices);
 
   logger.info(
@@ -419,7 +392,7 @@ async function leaveGroup(userId, gid, { reason = "탈퇴" } = {}) {
       (result.body.groupDeleted ? " (마지막 멤버 — 그룹 삭제)" : ""),
   );
 
-  // [7~9주차] 남은 사람이 있을 때만 — 알림(G10) + 열린 투표에서 이 사람 표·분모 빼기(G9)
+  // 남은 사람이 있을 때만 - 알림 + 열린 투표에서 이 사람 표, 분모 빼기
   if (!result.body.groupDeleted) {
     groupStats.invalidate(gid);
     const name = await resolveDisplayName(userId);
@@ -452,14 +425,9 @@ router.delete("/groups/:gid/members/me", verifyToken, async (req, res) => {
   }
 });
 
-// ═════════════════════════════════════════════════════════════
-// GET /invite/:code — 초대 랜딩 페이지 (HTML, 토큰 없음)
-// ═════════════════════════════════════════════════════════════
-// 카톡 등으로 링크를 받은 사람이 브라우저로 연다. 아직 로그인 전일 수 있으므로
-// **이 경로만 verifyToken 을 지나지 않는다.**
-//
-// 그래서 코드를 아는 사람에게만 의미 있는 최소한만 보여준다 —
-// 그룹 이름, 설명, 인원수. 멤버 이름·스크롤 수는 절대 넣지 않는다.
+// GET /invite/:code - 초대 랜딩 페이지 (HTML)
+// 링크를 받은 사람이 브라우저로 연다. 로그인 전일 수 있어서 이 경로만 토큰 검사를 안 한다.
+// 그래서 그룹 이름, 설명, 인원수만 보여 주고 멤버 정보는 넣지 않는다.
 function escapeHtml(s) {
   return String(s)
     .replace(/&/g, "&amp;")

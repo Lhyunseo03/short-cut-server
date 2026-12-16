@@ -1,9 +1,5 @@
-// ─────────────────────────────────────────────────────────────
-// utils/week.js — KST 주(월요일 시작) 계산 (8~9주차, G9)
-//
-// 그룹 한도는 주 단위다. 투표로 통과한 한도는 "다음 주 월요일 00:00 KST" 에 적용되고,
-// 구성원당 제안은 "이번 주에 한 번" 이다. 둘 다 같은 주 경계를 써야 해서 한곳에 둔다.
-// ─────────────────────────────────────────────────────────────
+// KST 주(월요일 시작) 계산
+// 그룹 한도 적용(다음 주 월요일)과 주 1회 제안 제한이 같은 기준을 써야 해서 한곳에 둔다.
 
 const { toKSTDateString, startOfKSTDay } = require("./time");
 
@@ -18,12 +14,12 @@ function startOfKSTWeek(now) {
   return today - ((dow + 6) % 7) * DAY_MS;
 }
 
-// 다음 주 월요일 00:00 KST (ms) — 통과한 한도가 적용되는 시각
+// 다음 주 월요일 00:00 KST (ms) - 통과한 한도가 적용되는 시각
 function nextMondayKST(now) {
   return startOfKSTWeek(now) + 7 * DAY_MS;
 }
 
-// 이번 주를 가리키는 문자열 — 그 주 월요일 날짜 "2026-10-19"
+// 이번 주를 가리키는 문자열 - 그 주 월요일 날짜 "2026-10-19"
 function weekKey(now) {
   return toKSTDateString(startOfKSTWeek(now));
 }

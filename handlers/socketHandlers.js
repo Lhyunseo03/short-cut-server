@@ -1,19 +1,17 @@
-// handlers/socketHandlers.js — Socket.IO 이벤트 핸들러
+// handlers/socketHandlers.js - Socket.IO 이벤트 핸들러
 
 const logger = require('../utils/logger');
 const { db } = require('../utils/firebase');  // ✅ 추가
 
-/**
- * scroll_event 데이터 형식 (확정 초안)
- * {
- *   userId:      string   — 기기 또는 사용자 식별자
- *   appPkg:      string   — 앱 패키지명 (ex. "com.example.app")
- *   timestamp:   number   — 이벤트 발생 시각 (Unix ms)
- *   scrollCount: number   — 누적 스크롤 횟수
- * }
- */
+// scroll_event 데이터 형식 (확정 초안)
+// {
+//   userId:      string   - 기기 또는 사용자 식별자
+//   appPkg:      string   - 앱 패키지명 (ex. "com.example.app")
+//   timestamp:   number   - 이벤트 발생 시각 (Unix ms)
+//   scrollCount: number   - 누적 스크롤 횟수
+// }
 
-// ── 필드 검증 ──────────────────────────────────────────────
+// 필드 검증
 const REQUIRED_FIELDS = ['userId', 'appPkg', 'timestamp', 'scrollCount'];
 
 function validateScrollEvent(data) {
@@ -46,7 +44,7 @@ function validateScrollEvent(data) {
   return { valid: true };
 }
 
-// ── scroll_event 핸들러 ────────────────────────────────────
+// scroll_event 핸들러
 async function handleScrollEvent(socket, data, callback) {
   const validation = validateScrollEvent(data);
   
@@ -94,7 +92,7 @@ async function handleScrollEvent(socket, data, callback) {
   }
 }
 
-// ── 소켓 등록 진입점 ───────────────────────────────────────
+// 소켓 등록 진입점
 function registerHandlers(io) {
   io.on('connection', (socket) => {
     const clientIp =
@@ -108,7 +106,7 @@ function registerHandlers(io) {
       await handleScrollEvent(socket, data, callback);
     });
 
-    // ping — 연결 확인용
+    // ping - 연결 확인용
     socket.on('ping_test', (data, callback) => {
       logger.info(`ping_test from ${socket.id}`);
       if (typeof callback === 'function') {

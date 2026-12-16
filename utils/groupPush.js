@@ -1,18 +1,9 @@
-// ─────────────────────────────────────────────────────────────
-// utils/groupPush.js — 그룹 알림 FCM 발송 (7~9주차, G7 · G8 · G9 · G10 · G11)
-//
-// utils/fcm.js 와 다른 점
-//   fcm.js     : "같은 사람의 다른 기기" 에 FLUSH / COUNT_UPDATED (동기화 신호)
-//   groupPush  : "그룹의 다른 사람들" 에게 사람이 읽는 알림 (한도 초과 · 넛지 · 투표 · 가입/탈퇴)
-//
-// 형식 (정은 GroupApi.kt 계약): data message { type, groupId, groupName, title, body }
-//   알림 모양(채널 · 아이콘)은 앱(GroupNotifications.kt)이 만든다. 서버는 글자만 준다.
-//   notification 이 아니라 data 로 보내는 이유: 앱이 꺼져 있어도 onMessageReceived 가 불려서
-//   종류별 채널 · 누르면 그 그룹 상세로 가기를 앱이 정할 수 있다.
-//
-// 받는 기기: 그 사람의 **로그인 중 + 토큰 있는** 기기 전부 (최근 sync 여부는 안 본다 —
-//   쇼츠를 안 보고 있어도 알림은 와야 하므로)
-// ─────────────────────────────────────────────────────────────
+// 그룹 알림 FCM 발송 (다른 그룹원에게)
+// fcm.js 는 같은 사람의 다른 기기에 동기화 신호를 보내고,
+// 여기는 그룹의 다른 사람에게 사람이 읽는 알림을 보낸다.
+// 형식: data message { type, groupId, groupName, title, body }
+// 알림 모양은 앱이 만든다. data 로 보내야 앱이 꺼져 있어도 앱 코드가 받아서 처리할 수 있다.
+// 받는 기기: 그 사람의 로그인 중이고 토큰이 있는 기기 전부
 
 const { db, admin } = require("./firebase");
 const logger = require("./logger");
@@ -45,7 +36,7 @@ async function pushToUsers(userIds, { type, groupId, groupName, title, body, ext
       type,
       groupId: String(groupId || ""),
       groupName: String(groupName || ""),
-      // [12/5] title 을 안 넘기면 키 자체를 안 보낸다 (NUDGE — 앱이 그룹 이름으로 제목을 만든다)
+      // title 을 안 넘기면 키 자체를 안 보낸다 (NUDGE - 앱이 그룹 이름으로 제목을 만든다)
       ...(title === undefined || title === null ? {} : { title: String(title) }),
       body: String(body || ""),
       sentAt: String(Date.now()),

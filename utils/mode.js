@@ -1,12 +1,9 @@
-// ─────────────────────────────────────────────────────────────
-// utils/mode.js — 일반/하드 모드와 "다음 주 월요일부터 일반" 예약 (12/4, POINTS_API.md §12)
-//
-// 하드 모드가 까다로우면 일반으로 돌리면 되니 하드 모드가 의미가 없었다. 그래서
-//   일반 → 하드   바로
-//   하드 → 일반   예약만. 다음 주 월요일 00:00 KST 부터 일반. 그 전에 하드를 다시 고르면 예약 취소
-// 저장: users/{uid}  appMode("normal"|"hard") · appModeAt · pendingMode("normal"|null) · pendingModeAt(ms|null)
-// 예약 적용은 **읽을 때** 한다 (/sync · /mode · /mode/reserve). 크론이 밀려도 틀리지 않는다 — 그룹 한도와 같은 방식.
-// ─────────────────────────────────────────────────────────────
+// 일반/하드 모드와 일반 모드 예약
+// 하드 모드를 바로 끌 수 있으면 의미가 없어서 이렇게 한다.
+//   일반 -> 하드   바로
+//   하드 -> 일반   예약만. 다음 주 월요일 00:00 부터 일반. 그 전에 하드를 다시 누르면 취소
+// 저장: users/{uid} 의 appMode, appModeAt, pendingMode, pendingModeAt
+// 예약은 읽을 때(/sync, /mode, /mode/reserve) 시각이 지났으면 적용한다.
 
 const { db } = require("./firebase");
 const { nextMondayKST } = require("./week");
@@ -14,7 +11,7 @@ const { nextMondayKST } = require("./week");
 const userRef = (uid) => db.collection("users").doc(uid);
 const valid = (m) => (m === "normal" || m === "hard" ? m : null);
 
-// 사용자 문서 내용 → 지금 모드. 예약 시각이 지났으면 적용한 값과 due: true
+// 사용자 문서 내용 -> 지금 모드. 예약 시각이 지났으면 적용한 값과 due: true
 function resolve(d, now) {
   let appMode = valid(d && d.appMode);
   let pendingMode = d && d.pendingMode === "normal" ? "normal" : null;
@@ -61,7 +58,7 @@ async function changeMode(userId, mode, now = Date.now()) {
       tx.set(ref, { appMode: "hard", pendingMode: "normal", pendingModeAt: at }, { merge: true });
       return { appMode: "hard", pendingMode: "normal", pendingModeAt: at, action: cur.pendingMode ? "none" : "reserved" };
     }
-    // 지금 일반(또는 저장된 적 없음) — 일반으로 저장. 예약 시각이 방금 지난 경우도 여기서 정리된다
+    // 지금 일반(또는 저장된 적 없음) - 일반으로 저장. 예약 시각이 방금 지난 경우도 여기서 정리된다
     const changed = cur.due || !snap.exists || snap.data().appMode !== "normal";
     if (changed) tx.set(ref, { appMode: "normal", appModeAt: now, pendingMode: null, pendingModeAt: null }, { merge: true });
     return { appMode: "normal", pendingMode: null, pendingModeAt: null, action: changed ? "normal" : "none" };
